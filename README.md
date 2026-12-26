@@ -52,6 +52,8 @@ Comments in the Teleport device identify the procedures recovered in IDA that we
 
 </details>
 
+The [Android ARM64 app](android/) is under active development. HarmonyOS NEXT boots and reaches the launcher in testing, but the Android preview is not yet fully stable.
+
 ## License
 
 HarmonyOS NEXT Kurumi was created by Keowu.
