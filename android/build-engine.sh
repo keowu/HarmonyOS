@@ -38,3 +38,5 @@ ninja -j "${KURUMI_BUILD_JOBS:-4}" qemu-system-aarch64 qemu-img
 "$cc" -c "$android_root/smoke-guest.S" -o smoke-guest.o
 "$toolchain/bin/ld.lld" --oformat=binary -Ttext=0x40200000 -e _start smoke-guest.o -o smoke-guest.bin
 cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" .
+"$cc" -O2 -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static -fno-pie \
+    -Wl,-e,_start "$android_root/arm64-init.c" -o arm64-init

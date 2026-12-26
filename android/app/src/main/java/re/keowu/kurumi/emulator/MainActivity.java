@@ -122,12 +122,16 @@ public final class MainActivity extends Activity {
                     ImageDownload.install(library, image, message -> runOnUiThread(() -> {
                         if (!isDestroyed() && cancel.isEnabled()) status.setText(message);
                     }));
-                    result = "Image verified and saved";
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && cancel.isEnabled()) status.setText("Preparing local guest files...");
+                    });
+                    ArmImagePreparation.prepare(this, ImageDownload.destination(library, image));
+                    result = "Image verified; local guest files prepared";
                 } catch (InterruptedException error) {
                     result = "Download cancelled";
                 } catch (Exception error) {
                     result = Thread.currentThread().isInterrupted()
-                        ? "Download cancelled" : "Download failed: " + error.getMessage();
+                        ? "Download cancelled" : "Image setup failed: " + error.getMessage();
                 }
                 String message = result;
                 runOnUiThread(() -> {

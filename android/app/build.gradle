@@ -41,11 +41,12 @@ def bundleEngine = tasks.register('bundleEngine', Sync) {
         }
     }
     from(engine.map { new File(it, 'smoke-guest.bin') }) { into 'assets' }
+    from(engine.map { new File(it, 'arm64-init') }) { into 'assets' }
     doFirst {
         if (!engineDirectory.isPresent()) {
             throw new GradleException('Set -PkurumiEngineDir to the native build directory')
         }
-        (artifacts.keySet() + ['smoke-guest.bin']).each { name ->
+        (artifacts.keySet() + ['smoke-guest.bin', 'arm64-init']).each { name ->
             if (!new File(engine.get(), name).isFile()) {
                 throw new GradleException("Missing engine artifact: " + name)
             }
