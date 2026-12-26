@@ -26,6 +26,10 @@ irm https://raw.githubusercontent.com/keowu/HarmonyOS/main/install.ps1 | iex
 
 Review the [Linux](install.sh) or [Windows](install.ps1) installer before running it. After installing, follow the [first-instance guide](https://harmony.keowu.re/docs/getting-started/first-instance/).
 
+### Android
+
+The [Android ARM64 app](android/) is under active development. HarmonyOS NEXT boots and reaches the launcher in testing, but the Android preview is not yet fully stable.
+
 <details>
 <summary>More screenshots</summary>
 
@@ -51,8 +55,6 @@ Guest behavior was correlated with `HarmonyOS-libdgles.i64`, `HarmonyOS-libdispl
 Comments in the Teleport device identify the procedures recovered in IDA that were used as references for registers, RPCs, interrupts, synchronization, input, and graphical composition.
 
 </details>
-
-The [Android ARM64 app](android/) is under active development. HarmonyOS NEXT boots and reaches the launcher in testing, but the Android preview is not yet fully stable.
 
 ## License
 
