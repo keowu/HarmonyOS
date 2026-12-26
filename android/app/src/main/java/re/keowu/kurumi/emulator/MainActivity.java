@@ -1,6 +1,10 @@
 package re.keowu.kurumi.emulator;
 
 import android.app.Activity;
+import android.graphics.Matrix;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
+import android.widget.ImageView;
 import android.os.Bundle;
 import android.widget.Button;
 import android.widget.ArrayAdapter;
@@ -20,6 +24,9 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     private Thread worker;
     private Thread downloadWorker;
+    private Thread guestWorker;
+    private Thread tapWorker;
+    private Path guestInput;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -76,6 +83,20 @@ public final class MainActivity extends Activity {
         status.setAccessibilityLiveRegion(TextView.ACCESSIBILITY_LIVE_REGION_POLITE);
         content.addView(status);
 
+        Button boot = new Button(this);
+        boot.setText("Start HarmonyOS (preview)");
+        content.addView(boot);
+        Button stop = new Button(this);
+        stop.setText("Stop HarmonyOS");
+        stop.setEnabled(false);
+        content.addView(stop);
+        android.widget.ImageView frame = new android.widget.ImageView(this);
+        frame.setAdjustViewBounds(true);
+        frame.setMaxHeight(getResources().getDisplayMetrics().heightPixels * 2 / 3);
+        frame.setContentDescription("HarmonyOS display");
+        content.addView(frame);
+        addGuestGestures(frame, status);
+
         Path library = getFilesDir().toPath().resolve("images");
         try (InputStream input = getAssets().open("downloads.json")) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -94,12 +115,64 @@ public final class MainActivity extends Activity {
         } catch (Exception error) {
             status.setText("Catalog unavailable: " + error.getMessage());
             download.setEnabled(false);
+            boot.setEnabled(false);
             return;
         }
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, labels);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         catalog.setAdapter(adapter);
         download.setEnabled(!images.isEmpty());
+        boot.setEnabled(!images.isEmpty());
+        stop.setOnClickListener(view -> {
+            if (guestWorker != null) guestWorker.interrupt();
+            stop.setEnabled(false);
+        });
+        boot.setOnClickListener(view -> {
+            int selected = catalog.getSelectedItemPosition();
+            if (guestWorker != null || downloadWorker != null || selected < 0 || selected >= images.size()) return;
+            JSONObject image = images.get(selected);
+            boot.setEnabled(false);
+            download.setEnabled(false);
+            catalog.setEnabled(false);
+            stop.setEnabled(true);
+            frame.setImageDrawable(null);
+            status.setText("Starting HarmonyOS...");
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            guestWorker = new Thread(() -> {
+                String result;
+                try {
+                    result = ArmGuest.run(this, ImageDownload.destination(library, image),
+                        message -> runOnUiThread(() -> {
+                            if (!isDestroyed()) status.setText(message);
+                        }),
+                        (bitmap, monitor) -> runOnUiThread(() -> {
+                            if (isDestroyed()) return;
+                            boolean first = guestInput == null;
+                            guestInput = monitor;
+                            frame.setImageBitmap(bitmap);
+                            if (first) frame.post(() -> frame.requestRectangleOnScreen(
+                                new android.graphics.Rect(0, 0, frame.getWidth(), frame.getHeight()), true));
+                        }));
+                } catch (InterruptedException stopped) {
+                    result = "HarmonyOS stopped";
+                } catch (Exception failure) {
+                    result = "Boot failed: " + failure.getMessage();
+                }
+                String message = result;
+                runOnUiThread(() -> {
+                    guestWorker = null;
+                    guestInput = null;
+                    if (isDestroyed()) return;
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    status.setText(message);
+                    stop.setEnabled(false);
+                    catalog.setEnabled(true);
+                    boot.setEnabled(true);
+                    download.setEnabled(true);
+                });
+            }, "kurumi-arm-guest");
+            guestWorker.start();
+        });
         cancel.setOnClickListener(view -> {
             if (downloadWorker != null) {
                 downloadWorker.interrupt();
@@ -112,6 +185,7 @@ public final class MainActivity extends Activity {
             if (downloadWorker != null || selected < 0 || selected >= images.size()) return;
             JSONObject image = images.get(selected);
             catalog.setEnabled(false);
+            boot.setEnabled(false);
             download.setEnabled(false);
             cancel.setEnabled(true);
             status.setText("Connecting to GitHub...");
@@ -140,6 +214,7 @@ public final class MainActivity extends Activity {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     status.setText(message);
                     cancel.setEnabled(false);
+                    boot.setEnabled(true);
                     download.setEnabled(true);
                     catalog.setEnabled(true);
                 });
@@ -148,9 +223,61 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void addGuestGestures(ImageView frame, TextView result) {
+        float[] down = new float[2];
+        int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        frame.setOnTouchListener((view, event) -> {
+            Path monitor = guestInput;
+            if (monitor == null || frame.getDrawable() == null) return false;
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                down[0] = event.getX();
+                down[1] = event.getY();
+                frame.getParent().requestDisallowInterceptTouchEvent(true);
+                return true;
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL
+                || event.getActionMasked() == MotionEvent.ACTION_UP) {
+                frame.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_UP && tapWorker == null) {
+                Matrix inverse = new Matrix();
+                if (!frame.getImageMatrix().invert(inverse)) return true;
+                boolean swipe = Math.hypot(event.getX() - down[0], event.getY() - down[1]) > slop;
+                float[] points = {down[0], down[1], event.getX(), event.getY()};
+                inverse.mapPoints(points);
+                float width = frame.getDrawable().getIntrinsicWidth();
+                float height = frame.getDrawable().getIntrinsicHeight();
+                float x = points[0] / width;
+                float y = points[1] / height;
+                if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+                    if (!swipe) frame.performClick();
+                    tapWorker = new Thread(() -> {
+                        String failure = null;
+                        try {
+                            GuestPreviewInput.gesture(monitor, x, y, points[2] / width, points[3] / height, swipe);
+                        } catch (Exception error) {
+                            failure = "Guest input unavailable: " + error.getMessage();
+                        }
+                        String message = failure;
+                        runOnUiThread(() -> {
+                            tapWorker = null;
+                            if (!isDestroyed() && monitor.equals(guestInput) && message != null) {
+                                result.setText(message);
+                            }
+                        });
+                    }, "kurumi-guest-input");
+                    tapWorker.start();
+                }
+            }
+            return true;
+        });
+    }
+
     @Override protected void onDestroy() {
         if (worker != null) worker.interrupt();
         if (downloadWorker != null) downloadWorker.interrupt();
+        if (guestWorker != null) guestWorker.interrupt();
+        if (tapWorker != null) tapWorker.interrupt();
         super.onDestroy();
     }
 }
