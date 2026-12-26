@@ -44,11 +44,11 @@
 OBJECT_DECLARE_SIMPLE_TYPE(TeleportExpressState, TELEPORT_EXPRESS)
 
 typedef struct QemuConsole QemuConsole;
+typedef struct QemuInputHandlerState QemuInputHandlerState;
 
 /* Constantes do Teleport Express. */
 #define TELEPORT_EXPRESS_VIRTIO_ID 32
 #define TELEPORT_EXPRESS_QUEUE_SIZE 1024
-#define TELEPORT_SYNC_WAKE_HISTORY 1024
 
 /*
  * Estado de compatibilidade reconstruído a partir dos procedimentos
@@ -77,12 +77,15 @@ struct TeleportExpressState {
     GPtrArray *input_irq_elements;
     GPtrArray *keyboard_irq_elements;
     GPtrArray *touch_irq_elements;
+    GPtrArray *bridge_irq_elements;
     uint64_t sync_bitmap_addr;
     uint64_t sync_bitmap_size;
     QEMUTimer *sync_wake_timer;
-    uint32_t sync_wake_ids[TELEPORT_SYNC_WAKE_HISTORY];
-    uint32_t sync_wake_count;
-    uint32_t sync_wake_next;
+    QEMUTimer *output_poll_timer;
+#if defined(__ANDROID__) || defined(KURUMI_REFERENCE_GLES)
+    QEMUTimer *sync_probe_timer;
+    uint32_t sync_probe_id;
+#endif
     bool sync_wake_pending;
     uint64_t touch_buffer_addr;
     uint64_t touch_buffer_size;
@@ -90,10 +93,20 @@ struct TeleportExpressState {
     uint64_t keyboard_buffer_size;
     GQueue *keyboard_events;
     GQueue *touch_events;
+    QemuInputHandlerState *touch_input;
+    int touch_input_x;
+    int touch_input_y;
+    bool touch_input_pressed;
+    bool touch_input_dirty;
     QemuConsole *console;
     void *gl_context;
     uint32_t gl_texture;
     uint32_t gl_framebuffer;
+#if defined(__ANDROID__) || defined(KURUMI_REFERENCE_GLES)
+    uint32_t gl_preview_framebuffer;
+    uint32_t gl_preview_color;
+    int64_t gl_preview_next_ms;
+#endif
     uint32_t gl_vertex_array;
     GHashTable *gl_programs;
     GHashTable *gl_shaders;
@@ -111,6 +124,7 @@ struct TeleportExpressState {
     GHashTable *gl_context_array_buffers;
     GHashTable *gl_context_programs;
     GHashTable *gl_context_framebuffers;
+    GHashTable *gl_context_read_framebuffers;
     GHashTable *gl_context_vertex_arrays;
     GHashTable *gl_context_clear_colors;
     GHashTable *gl_context_viewports;
@@ -127,6 +141,7 @@ struct TeleportExpressState {
     GHashTable *gl_thread_external_texture_bindings;
     GHashTable *gl_sync_fences;
     GHashTable *gl_gbuffers;
+    GHashTable *gl_texture_gbuffers;
     GHashTable *gl_thread_gbuffers;
     uint32_t gl_guest_framebuffer;
     uint32_t gl_active_texture;

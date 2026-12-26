@@ -49,8 +49,99 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "ui/console.h"
-#ifdef CONFIG_OPENGL
+#include "ui/input.h"
+#if defined(__ANDROID__) || defined(KURUMI_REFERENCE_GLES)
+#include <EGL/egl.h>
+#include <GLES3/gl32.h>
+#include "exec/address-spaces.h"
+#define CONFIG_OPENGL 1
+#elif defined(CONFIG_OPENGL)
 #include <epoxy/gl.h>
+#endif
+
+#ifdef KURUMI_REFERENCE_GLES
+/* Compile only this device with the mobile renderer for an A/B comparison. */
+#define __ANDROID__ 1
+#endif
+
+#ifdef __ANDROID__
+typedef struct {
+    EGLDisplay display;
+    EGLSurface surface;
+    EGLContext context;
+} TeleportAndroidGL;
+
+static void teleport_android_destroy(QemuConsole *console, QEMUGLContext opaque)
+{
+    TeleportAndroidGL *gl = opaque;
+    eglMakeCurrent(gl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(gl->display, gl->context);
+    eglDestroySurface(gl->display, gl->surface);
+    eglTerminate(gl->display);
+    g_free(gl);
+}
+
+static QEMUGLContext teleport_android_create(QemuConsole *console, QEMUGLParams *params)
+{
+    const EGLint attributes[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE
+    };
+    const EGLint size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLConfig config;
+    EGLint count;
+    TeleportAndroidGL *gl;
+    static bool reported;
+
+    if (!eglInitialize(display, NULL, NULL)) {
+        if (!reported) {
+            fprintf(stderr, "teleport: Android EGL initialization failed (0x%x)\n", eglGetError());
+            reported = true;
+        }
+        return NULL;
+    }
+    if (!eglBindAPI(EGL_OPENGL_ES_API) ||
+        !eglChooseConfig(display, attributes, &config, 1, &count) || count != 1) {
+        eglTerminate(display);
+        return NULL;
+    }
+    gl = g_new0(TeleportAndroidGL, 1);
+    gl->display = display;
+    gl->context = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
+    gl->surface = eglCreatePbufferSurface(display, config, size);
+    if (gl->context == EGL_NO_CONTEXT || gl->surface == EGL_NO_SURFACE) {
+        if (!reported) {
+            fprintf(stderr, "teleport: Android EGL context or pbuffer failed (0x%x)\n", eglGetError());
+            reported = true;
+        }
+        teleport_android_destroy(console, gl);
+        return NULL;
+    }
+    if (!reported) {
+        fprintf(stderr, "teleport: Android EGL context created\n");
+        reported = true;
+    }
+    return gl;
+}
+
+static int teleport_android_current(QemuConsole *console, QEMUGLContext opaque)
+{
+    TeleportAndroidGL *gl = opaque;
+    if (!gl) {
+        EGLDisplay display = eglGetCurrentDisplay();
+        return display == EGL_NO_DISPLAY ||
+               eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
+               ? 0 : -1;
+    }
+    return eglMakeCurrent(gl->display, gl->surface, gl->surface, gl->context) ? 0 : -1;
+}
+
+#define console_has_gl(console) ((console) != NULL)
+#define dpy_gl_ctx_create teleport_android_create
+#define dpy_gl_ctx_destroy teleport_android_destroy
+#define dpy_gl_ctx_make_current teleport_android_current
 #endif
 
 /* Layout do primeiro descritor de cada chamada enviada pelo guest. */
@@ -71,6 +162,7 @@
 /* IDs e formatos dos devices assíncronos registrados na fila de entrada. */
 #define TELEPORT_KEYBOARD_DEVICE_ID 4
 #define TELEPORT_TOUCH_DEVICE_ID 3
+#define TELEPORT_BRIDGE_DEVICE_ID 40
 #define TELEPORT_SYNC_DEVICE_ID 50
 #define TELEPORT_TOUCH_PACKET_SIZE 132
 #define TELEPORT_KEYBOARD_PACKET_SIZE 500
@@ -122,10 +214,36 @@
 /* Geometria do console host e da superfície lógica do guest. */
 #define TELEPORT_PREVIEW_WIDTH 448
 #define TELEPORT_PREVIEW_HEIGHT 924
+#ifdef __ANDROID__
+static int teleport_guest_width = 1344;
+static int teleport_guest_height = 2772;
+#define TELEPORT_GUEST_WIDTH teleport_guest_width
+#define TELEPORT_GUEST_HEIGHT teleport_guest_height
+#else
 #define TELEPORT_GUEST_WIDTH 1344
 #define TELEPORT_GUEST_HEIGHT 2772
+#endif
 
 static uint32_t teleport_sync_signal_id( TeleportExpressState *state, uint32_t sync_id, bool verbose );
+static bool teleport_commit_trace_enabled(void);
+
+#define TELEPORT_FRAME_TRACE(event, format, ...) do {                       \
+    if (teleport_commit_trace_enabled()) {                                 \
+        fprintf(stderr, "KURUMI_COMMIT %" PRId64 " %" PRId64 " " event        \
+                " " format "\n", g_get_monotonic_time(),                     \
+                qemu_clock_get_us(QEMU_CLOCK_VIRTUAL), __VA_ARGS__);         \
+    }                                                                     \
+} while (0)
+
+#define TELEPORT_COMMIT_TRACE(event, format, ...) do {                      \
+    static unsigned remaining = 64;                                         \
+    if (remaining && teleport_commit_trace_enabled()) {                      \
+        remaining--;                                                        \
+        fprintf(stderr, "KURUMI_COMMIT %" PRId64 " %" PRId64 " " event        \
+                " " format "\n", g_get_monotonic_time(),                     \
+                qemu_clock_get_us(QEMU_CLOCK_VIRTUAL), __VA_ARGS__);         \
+    }                                                                       \
+} while (0)
 static void teleport_sync_schedule_late_wake( TeleportExpressState *state );
 
 #ifdef CONFIG_OPENGL
@@ -145,6 +263,7 @@ typedef struct TeleportTouchEvent {
 
 } TeleportTouchEvent;
 
+#ifdef CONFIG_OPENGL
 /* Retângulo OpenGL preservado por contexto para viewport e scissor. */
 typedef struct TeleportGLRectState {
 
@@ -209,6 +328,7 @@ static int teleport_gl_capability_index(GLenum capability) {
 
   return -1;
 }
+#endif
 
 /* Evento de teclado do host aguardando um descritor de IRQ do guest. */
 typedef struct TeleportKeyboardEvent {
@@ -622,17 +742,74 @@ static void teleport_gl_mark_rendered(TeleportExpressState *state, bool visible_
     TeleportGLGBuffer *gbuffer;
 
     state->gl_guest_rendered = true;
-    if (!visible_content || state->gl_guest_framebuffer != 0) {
-
+    if (!visible_content) {
         return;
     }
-    gbuffer = teleport_gl_lookup_gbuffer(state, state->active_guest_gbuffer);
+    if (state->gl_guest_framebuffer == 0) {
+        gbuffer = teleport_gl_lookup_gbuffer(state, state->active_guest_gbuffer);
+    } else {
+        GLint framebuffer = 0;
+        GLint type = GL_NONE;
+        GLint texture = 0;
+        GLint level = -1;
+
+        /* RenderService can draw through an FBO attached to the EGLImage. */
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        if (framebuffer == 0) {
+            return;
+        }
+        glGetFramebufferAttachmentParameteriv(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        if (type != GL_TEXTURE) {
+            return;
+        }
+        glGetFramebufferAttachmentParameteriv(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
+        if (level != 0) {
+            return;
+        }
+        glGetFramebufferAttachmentParameteriv(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &texture);
+        gbuffer = g_hash_table_lookup(state->gl_texture_gbuffers,
+                                      GUINT_TO_POINTER(texture));
+        if (gbuffer && !gbuffer->rendered) {
+            TELEPORT_COMMIT_TRACE("alias_write", "gbuffer=%" PRIx64 " fbo=%d",
+                                  gbuffer->guest_id, framebuffer);
+        }
+    }
     if (gbuffer != NULL) {
     
         gbuffer->rendered = true;
     
     }
 
+}
+
+static void teleport_probe_gl_write(TeleportExpressState *state,
+                                    uint64_t function, GLenum error,
+                                    GLbitfield clear_mask)
+{
+    static unsigned samples[2][2];
+    bool clear = function == 186;
+    bool offscreen = state->gl_guest_framebuffer != 0;
+    GLint draw_fbo = 0;
+    GLint read_fbo = 0;
+
+    if (samples[clear][offscreen] >= 4 || !g_getenv("TELEPORT_DRAW_PROBE")) {
+        return;
+    }
+    samples[clear][offscreen]++;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    fprintf(stderr, "teleport: %s fn=%" PRIu64 " ctx=0x%016" PRIx64
+            " gbuffer=0x%016" PRIx64 " guest_fbo=%u draw_fbo=%d"
+            " read_fbo=%d mask=0x%x error=0x%x\n",
+            clear ? "clear" : "draw", function, state->active_guest_context,
+            state->active_guest_gbuffer, state->gl_guest_framebuffer,
+            draw_fbo, read_fbo, clear_mask, error);
 }
 
 static const uint8_t *teleport_cluster_parameter(const GByteArray *commands, const GByteArray *data, size_t record_offset, uint64_t index, uint64_t *size) {
@@ -777,11 +954,20 @@ static TeleportGLGBuffer *teleport_gl_get_gbuffer(TeleportExpressState *state, u
 
         GLboolean scissor_enabled = glIsEnabled(GL_SCISSOR_TEST);
         GLfloat old_clear_color[4];
+#ifdef __ANDROID__
+        GLboolean old_color_mask[4];
+        glGetBooleanv(GL_COLOR_WRITEMASK, old_color_mask);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#endif
 
         glGetFloatv(GL_COLOR_CLEAR_VALUE, old_clear_color);
         glDisable(GL_SCISSOR_TEST);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+#ifdef __ANDROID__
+        glColorMask(old_color_mask[0], old_color_mask[1],
+                    old_color_mask[2], old_color_mask[3]);
+#endif
         glClearColor(old_clear_color[0], old_clear_color[1], old_clear_color[2], old_clear_color[3]);
         if (scissor_enabled) {
         
@@ -791,6 +977,8 @@ static TeleportGLGBuffer *teleport_gl_get_gbuffer(TeleportExpressState *state, u
     
     }
     g_hash_table_insert(state->gl_gbuffers, GSIZE_TO_POINTER((gsize)guest_id), gbuffer);
+    g_hash_table_insert(state->gl_texture_gbuffers,
+                        GUINT_TO_POINTER(gbuffer->texture), gbuffer);
     
     qemu_log_mask(LOG_GUEST_ERROR,
                   "teleport-express: created gbuffer id=0x%016" PRIx64
@@ -801,6 +989,43 @@ static TeleportGLGBuffer *teleport_gl_get_gbuffer(TeleportExpressState *state, u
     return gbuffer;
 }
 
+#ifdef __ANDROID__
+static void teleport_probe_pixels(const char *stage, GLuint framebuffer,
+                                  int x, int y, int width, int height)
+{
+    static const int points[][2] = {{1, 1}, {3, 1}, {2, 2}, {1, 3}, {3, 3}};
+    uint8_t pixels[G_N_ELEMENTS(points)][4] = {0};
+    GLint pack_buffer, pack_row_length, pack_skip_rows, pack_skip_pixels;
+
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &pack_row_length);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &pack_skip_rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &pack_skip_pixels);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    for (unsigned i = 0; i < G_N_ELEMENTS(points); i++) {
+        glReadPixels(x + (width - 1) * points[i][0] / 4,
+                     y + (height - 1) * points[i][1] / 4,
+                     1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels[i]);
+    }
+    GLenum error = glGetError();
+    glPixelStorei(GL_PACK_ROW_LENGTH, pack_row_length);
+    glPixelStorei(GL_PACK_SKIP_ROWS, pack_skip_rows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, pack_skip_pixels);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+    fprintf(stderr, "teleport: pixels %s fbo=%u error=0x%x", stage, framebuffer,
+            error);
+    for (unsigned i = 0; i < G_N_ELEMENTS(points); i++) {
+        fprintf(stderr, " %02x%02x%02x%02x", pixels[i][0], pixels[i][1],
+                pixels[i][2], pixels[i][3]);
+    }
+    fputc('\n', stderr);
+}
+#endif
+
 static bool teleport_gl_blit_gbuffer(TeleportExpressState *state, uint64_t guest_id, int source_x, int source_y, int source_width, int source_height, int destination_x, int destination_y, int destination_width, int destination_height, bool clear) {
 
     TeleportGLGBuffer *gbuffer = teleport_gl_lookup_gbuffer(state, guest_id);
@@ -808,8 +1033,28 @@ static bool teleport_gl_blit_gbuffer(TeleportExpressState *state, uint64_t guest
     GLint old_draw_framebuffer;
     GLboolean scissor_enabled;
     GLenum error;
+    bool can_blit = gbuffer && gbuffer->rendered;
 
-    if (gbuffer == NULL || !gbuffer->rendered || !teleport_gl_init(state) || dpy_gl_ctx_make_current(state->console, state->gl_context) != 0) {
+#ifdef __ANDROID__
+    static bool reported_missing_buffer;
+    if (gbuffer && gbuffer->owns_storage && gbuffer->framebuffer &&
+        !state->gl_scanout && state->frame_count < 8) {
+        can_blit = true;
+    }
+    if ((!gbuffer || !gbuffer->rendered) && !reported_missing_buffer) {
+        fprintf(stderr, "teleport: layer buffer 0x%016" PRIx64 " %s, probe=%d\n",
+                guest_id, gbuffer ? "not marked rendered" : "not registered", can_blit);
+        reported_missing_buffer = true;
+    }
+#endif
+    if (!can_blit) {
+        TELEPORT_COMMIT_TRACE("blit_skip", "gbuffer=%" PRIx64 " reason=%s",
+                              guest_id, gbuffer ? "not_drawn" : "not_registered");
+        return false;
+    }
+    if (!teleport_gl_init(state) || dpy_gl_ctx_make_current(state->console, state->gl_context) != 0) {
+        TELEPORT_COMMIT_TRACE("blit_skip", "gbuffer=%" PRIx64 " reason=gl_context",
+                              guest_id);
         
         return false;
     }
@@ -877,6 +1122,29 @@ static bool teleport_gl_blit_gbuffer(TeleportExpressState *state, uint64_t guest
         GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     error = glGetError();
+#ifdef __ANDROID__
+    static unsigned probe_count;
+    if (error == GL_NO_ERROR && probe_count < 8 &&
+        g_getenv("TELEPORT_SCANOUT_DUMP")) {
+        fprintf(stderr, "teleport: pixel probe=%u id=0x%016" PRIx64
+                " rendered=%d\n", ++probe_count, guest_id, gbuffer->rendered);
+        teleport_probe_pixels("source", gbuffer->framebuffer, source_x,
+                              gbuffer->height - source_y - source_height,
+                              source_width, source_height);
+        teleport_probe_pixels("destination", state->gl_framebuffer,
+                              destination_x,
+                              TELEPORT_GUEST_HEIGHT - destination_y -
+                              destination_height, destination_width,
+                              destination_height);
+    }
+    static bool reported_blit[2];
+    bool failed = error != GL_NO_ERROR;
+    if (!reported_blit[failed]) {
+        fprintf(stderr, "teleport: first layer blit %s (GL 0x%x)\n",
+                failed ? "failed" : "succeeded", error);
+        reported_blit[failed] = true;
+    }
+#endif
     glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_framebuffer);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_framebuffer);
     if (scissor_enabled) {
@@ -960,6 +1228,11 @@ static void teleport_gl_restore_program(TeleportExpressState *state) {
 
 }
 
+static struct {
+    unsigned clusters, records, draw_records, no_context, invalid_params;
+    unsigned no_index_buffer, no_vertex_buffer;
+} teleport_draw_probe;
+
 static bool teleport_gl_vertex_state_is_safe(bool indexed) {
 
     GLint attributes = 0;
@@ -970,6 +1243,7 @@ static bool teleport_gl_vertex_state_is_safe(bool indexed) {
 
         glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element_buffer);
         if (element_buffer == 0) {
+            teleport_draw_probe.no_index_buffer++;
         
             qemu_log_mask(LOG_GUEST_ERROR,
                           "teleport-express: skipping indexed draw without"
@@ -995,6 +1269,7 @@ static bool teleport_gl_vertex_state_is_safe(bool indexed) {
         }
         glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buffer);
         if (buffer == 0) {
+            teleport_draw_probe.no_vertex_buffer++;
         
             qemu_log_mask(LOG_GUEST_ERROR,
                           "teleport-express: skipping draw with enabled"
@@ -1148,29 +1423,27 @@ static void teleport_gl_prepare_draw_textures(TeleportExpressState *state) {
 
 }
 
-static void teleport_gl_restore_framebuffer(TeleportExpressState *state) {
-
-    TeleportGLGBuffer *gbuffer;
-    GLuint framebuffer;
-
-    state->gl_guest_framebuffer = GPOINTER_TO_UINT(g_hash_table_lookup(
-        state->gl_context_framebuffers,
-        GSIZE_TO_POINTER((gsize)(state->active_guest_context ?: 1))));
-    if (state->gl_guest_framebuffer != 0) {
-
-        framebuffer = teleport_gl_lookup(
-            state, state->gl_framebuffers, state->gl_guest_framebuffer);
-
-    } else {
-
-        gbuffer = teleport_gl_lookup_gbuffer(
-            state, state->active_guest_gbuffer);
-        framebuffer = gbuffer != NULL
-            ? gbuffer->framebuffer : state->gl_framebuffer;
-
+static GLuint teleport_gl_framebuffer_name(TeleportExpressState *state,
+                                           uint32_t guest)
+{
+    if (guest != 0) {
+        return teleport_gl_lookup(state, state->gl_framebuffers, guest);
     }
+    TeleportGLGBuffer *gbuffer = teleport_gl_lookup_gbuffer(
+        state, state->active_guest_gbuffer);
+    return gbuffer ? gbuffer->framebuffer : state->gl_framebuffer;
+}
 
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+static void teleport_gl_restore_framebuffer(TeleportExpressState *state) {
+    gpointer key = GSIZE_TO_POINTER((gsize)(state->active_guest_context ?: 1));
+    uint32_t read = GPOINTER_TO_UINT(g_hash_table_lookup(
+        state->gl_context_read_framebuffers, key));
+    state->gl_guest_framebuffer = GPOINTER_TO_UINT(g_hash_table_lookup(
+        state->gl_context_framebuffers, key));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
+        teleport_gl_framebuffer_name(state, state->gl_guest_framebuffer));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,
+        teleport_gl_framebuffer_name(state, read));
 
 }
 
@@ -1308,8 +1581,10 @@ static void teleport_gl_restore_pixel_store_state(TeleportExpressState *state) {
     glPixelStorei(GL_PACK_ROW_LENGTH, pixel_store->pack_row_length);
     glPixelStorei(GL_PACK_SKIP_PIXELS, pixel_store->pack_skip_pixels);
     glPixelStorei(GL_PACK_SKIP_ROWS, pixel_store->pack_skip_rows);
+#ifndef __ANDROID__
     glPixelStorei(GL_PACK_IMAGE_HEIGHT, pixel_store->pack_image_height);
     glPixelStorei(GL_PACK_SKIP_IMAGES, pixel_store->pack_skip_images);
+#endif
     glPixelStorei(GL_UNPACK_ALIGNMENT, pixel_store->unpack_alignment);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, pixel_store->unpack_row_length);
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, pixel_store->unpack_skip_pixels);
@@ -1319,23 +1594,101 @@ static void teleport_gl_restore_pixel_store_state(TeleportExpressState *state) {
 
 }
 
-static void teleport_dump_gl_scanout(TeleportExpressState *state) {
+#ifdef __ANDROID__
+static GLuint teleport_gl_preview(TeleportExpressState *state, int width,
+                                   int height)
+{
+    GLint draw_fbo, renderbuffer;
+    bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    if (!state->gl_preview_framebuffer) {
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+        glGenRenderbuffers(1, &state->gl_preview_color);
+        glBindRenderbuffer(GL_RENDERBUFFER, state->gl_preview_color);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+        glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
+        glGenFramebuffers(1, &state->gl_preview_framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->gl_preview_framebuffer);
+        glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                  GL_RENDERBUFFER, state->gl_preview_color);
+    } else {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->gl_preview_framebuffer);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, state->gl_framebuffer);
+    glDisable(GL_SCISSOR_TEST);
+    glBlitFramebuffer(0, 0, TELEPORT_GUEST_WIDTH, TELEPORT_GUEST_HEIGHT,
+                      0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (scissor) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+    return state->gl_preview_framebuffer;
+}
+#endif
+
+#ifdef __ANDROID__
+/* The Activity creates this session-private mapping after accepting the
+ * first BMP. A POSIX lock keeps its Bitmap copy and our writes disjoint. */
+static bool teleport_preview_rgba(const uint8_t *pixels, int width, int height)
+{
+    const char *path = g_getenv("KURUMI_RGBA_PREVIEW");
+    const size_t stride = width * 4;
+    const size_t size = 8 + stride * height;
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    struct stat st;
+    uint8_t *map;
+    int fd;
+
+    if (!path || !*path) {
+        return false;
+    }
+    fd = qemu_open_old(path, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) {
+        return false;
+    }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != size ||
+        fcntl(fd, F_SETLK, &lock)) {
+        close(fd);
+        return false;
+    }
+    map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    for (int y = 0; y < height; y++) {
+        memcpy(map + 8 + y * stride, pixels + (height - 1 - y) * stride, stride);
+    }
+    stq_le_p(map, ldq_le_p(map) + 1);
+    munmap(map, size);
+    close(fd);
+    return true;
+}
+#endif
+
+static void teleport_dump_gl_scanout(TeleportExpressState *state, bool preview) {
 
     enum {
 
         bmp_header_size = 54,
-        row_bytes = TELEPORT_GUEST_WIDTH * 3,
-        image_bytes = row_bytes * TELEPORT_GUEST_HEIGHT,
-        file_bytes = bmp_header_size + image_bytes,
-
     };
+    const int width = preview ? TELEPORT_PREVIEW_WIDTH : TELEPORT_GUEST_WIDTH;
+    const int height = preview ? TELEPORT_PREVIEW_HEIGHT : TELEPORT_GUEST_HEIGHT;
+    const int image_bytes = width * height * 3;
+    const int file_bytes = bmp_header_size + image_bytes;
+#ifdef __ANDROID__
+    const int readback_bytes = bmp_header_size + width * height * 4;
+#else
+    const int readback_bytes = file_bytes;
+#endif
 
-    g_autoptr(GByteArray) bmp = g_byte_array_sized_new(file_bytes);
+    g_autoptr(GByteArray) bmp = g_byte_array_sized_new(readback_bytes);
     g_autoptr(GError) error = NULL;
     GLint old_read_framebuffer;
     GLint old_pack_alignment;
     GLint old_pixel_pack_buffer;
-    const char *dump_path = g_getenv("TELEPORT_SCANOUT_DUMP");
+    const char *dump_path = g_getenv(preview ? "TELEPORT_LIVE_PREVIEW"
+                                             : "TELEPORT_SCANOUT_DUMP");
 
     if (dump_path == NULL || dump_path[0] == '\0') {
 
@@ -1343,15 +1696,15 @@ static void teleport_dump_gl_scanout(TeleportExpressState *state) {
 
     }
 
-    g_byte_array_set_size(bmp, file_bytes);
+    g_byte_array_set_size(bmp, readback_bytes);
     memset(bmp->data, 0, bmp_header_size);
     bmp->data[0] = 'B';
     bmp->data[1] = 'M';
     stl_le_p(bmp->data + 2, file_bytes);
     stl_le_p(bmp->data + 10, bmp_header_size);
     stl_le_p(bmp->data + 14, 40);
-    stl_le_p(bmp->data + 18, TELEPORT_GUEST_WIDTH);
-    stl_le_p(bmp->data + 22, TELEPORT_GUEST_HEIGHT);
+    stl_le_p(bmp->data + 18, width);
+    stl_le_p(bmp->data + 22, height);
     stw_le_p(bmp->data + 26, 1);
     stw_le_p(bmp->data + 28, 24);
     stl_le_p(bmp->data + 34, image_bytes);
@@ -1360,15 +1713,80 @@ static void teleport_dump_gl_scanout(TeleportExpressState *state) {
     glGetIntegerv(GL_PACK_ALIGNMENT, &old_pack_alignment);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &old_pixel_pack_buffer);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, state->gl_framebuffer);
+    GLuint read_fbo = state->gl_framebuffer;
+#ifdef __ANDROID__
+    if (preview) {
+        read_fbo = teleport_gl_preview(state, width, height);
+    }
+#endif
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels(0, 0, TELEPORT_GUEST_WIDTH, TELEPORT_GUEST_HEIGHT,
+#ifdef __ANDROID__
+    uint8_t *rgba = bmp->data + bmp_header_size;
+    const GLenum pack_keys[] = {GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
+    GLint pack_values[G_N_ELEMENTS(pack_keys)];
+    for (size_t i = 0; i < G_N_ELEMENTS(pack_keys); i++) {
+        glGetIntegerv(pack_keys[i], &pack_values[i]);
+        glPixelStorei(pack_keys[i], 0);
+    }
+    glReadPixels(0, 0, width, height,
+                 GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    GLenum read_error = glGetError();
+    for (size_t i = 0; i < G_N_ELEMENTS(pack_keys); i++) {
+        glPixelStorei(pack_keys[i], pack_values[i]);
+    }
+    bool shared = read_error == GL_NO_ERROR && preview && state->gl_scanout &&
+                  teleport_preview_rgba(rgba, width, height);
+    if (read_error == GL_NO_ERROR && !shared) {
+        for (size_t i = 0; i < image_bytes / 3; i++) {
+            uint8_t red = rgba[i * 4];
+            uint8_t green = rgba[i * 4 + 1];
+            uint8_t blue = rgba[i * 4 + 2];
+            rgba[i * 3] = blue;
+            rgba[i * 3 + 1] = green;
+            rgba[i * 3 + 2] = red;
+        }
+        g_byte_array_set_size(bmp, file_bytes);
+    }
+#else
+    glReadPixels(0, 0, width, height,
                  GL_BGR, GL_UNSIGNED_BYTE, bmp->data + bmp_header_size);
+#endif
     glPixelStorei(GL_PACK_ALIGNMENT, old_pack_alignment);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, old_pixel_pack_buffer);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_framebuffer);
 
+#ifdef __ANDROID__
+    if (read_error != GL_NO_ERROR) {
+        static bool reported_error;
+        if (!reported_error) {
+            fprintf(stderr, "teleport: scanout readback failed (GL 0x%x)\n",
+                    read_error);
+            reported_error = true;
+        }
+        return;
+    }
+    if (shared) {
+        return;
+    }
+    bool varied = false;
+    for (size_t i = 3; i < image_bytes; i += 3) {
+        if (memcmp(bmp->data + bmp_header_size,
+                   bmp->data + bmp_header_size + i, 3) != 0) {
+            varied = true;
+            break;
+        }
+    }
+    if (!varied && (!preview || !state->gl_scanout)) {
+        static bool reported_uniform;
+        if (!reported_uniform) {
+            fprintf(stderr, "teleport: first composed scanout was uniform\n");
+            reported_uniform = true;
+        }
+        return;
+    }
+#endif
     if (!g_file_set_contents(dump_path,
                              (const char *)bmp->data, bmp->len, &error)) {
 
@@ -1378,6 +1796,12 @@ static void teleport_dump_gl_scanout(TeleportExpressState *state) {
 
     } else {
 
+#ifdef __ANDROID__
+        if (!state->gl_scanout) {
+            fprintf(stderr, "teleport: first nonuniform scanout %dx%d\n",
+                    width, height);
+        }
+#endif
         qemu_log_mask(LOG_GUEST_ERROR,
                       "teleport-express: dumped GL scanout frame=%" PRIu64
                       " bytes=%u\n",
@@ -1419,9 +1843,29 @@ static bool teleport_present_gl_frame(TeleportExpressState *state) {
      * ela pode ser substituída por uma fence GL.
      */
     glFinish();
+#ifdef __ANDROID__
+    if (state->gl_guest_rendered) {
+        const char *live = g_getenv("TELEPORT_LIVE_PREVIEW");
+        if (live && *live) {
+            int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+            if (now >= state->gl_preview_next_ms) {
+                state->gl_preview_next_ms = now +
+                    (g_getenv("KURUMI_FAST_PREVIEW") ? 80 : 500);
+                teleport_dump_gl_scanout(state, true);
+                state->gl_scanout = g_file_test(live, G_FILE_TEST_IS_REGULAR);
+            }
+        } else if (!state->gl_scanout) {
+            teleport_dump_gl_scanout(state, false);
+            const char *path = g_getenv("TELEPORT_SCANOUT_DUMP");
+            state->gl_scanout = path && g_file_test(path, G_FILE_TEST_IS_REGULAR);
+        }
+    }
+    teleport_gl_release_current(state);
+    return true;
+#else
     if ((state->frame_count + 1) % 60 == 0) {
 
-        teleport_dump_gl_scanout(state);
+        teleport_dump_gl_scanout(state, false);
 
     }
 
@@ -1446,6 +1890,7 @@ static bool teleport_present_gl_frame(TeleportExpressState *state) {
     dpy_gl_update(state->console, 0, 0, TELEPORT_GUEST_WIDTH,
                   TELEPORT_GUEST_HEIGHT);
     return true;
+#endif
 
 }
 
@@ -1798,6 +2243,7 @@ static void teleport_log_element(TeleportExpressState *state, VirtQueueElement *
         state->active_call_id = call_id;
         state->active_thread_id = thread_id;
         state->active_process_id = process_id;
+#ifdef CONFIG_OPENGL
         state->active_guest_context = (uint64_t)(uintptr_t)
             g_hash_table_lookup(
                 state->gl_thread_contexts,
@@ -1808,6 +2254,7 @@ static void teleport_log_element(TeleportExpressState *state, VirtQueueElement *
                 state->gl_thread_gbuffers,
                 GSIZE_TO_POINTER((gsize)teleport_gl_thread_key(
                     process_id, thread_id)));
+#endif
         state->pending_params = param_count;
         state->active_param_count = param_count;
 
@@ -1819,6 +2266,24 @@ static void teleport_log_element(TeleportExpressState *state, VirtQueueElement *
         param_index = param_count - state->pending_params + 1;
         state->pending_params--;
 
+    }
+
+    if ((call_id & 0xffffff) == TELEPORT_CLUSTER_CALL_ID &&
+        teleport_commit_trace_enabled()) {
+        TELEPORT_FRAME_TRACE("cluster_queue",
+                             "seq=%" PRIu64 " role=%s call=%" PRIx64
+                             " pid=%" PRIu64 " tid=%" PRIu64
+                             " params=%" PRIu64 " index=%" PRIu64
+                             " in_bytes=%zu out_bytes=%zu",
+                             (uint64_t)state->output_sequence + 1, role, call_id,
+                             state->active_process_id, state->active_thread_id,
+                             param_count, param_index,
+                             iov_size(elem->in_sg, elem->in_num),
+                             iov_size(elem->out_sg, elem->out_num));
+    }
+
+    if (!(qemu_loglevel_mask(LOG_GUEST_ERROR))) {
+        return;
     }
 
     hex = g_malloc0(copied * 3 + 1);
@@ -1888,6 +2353,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
     GLuint object;
 
     if (param_count == 0) {
+        teleport_draw_probe.invalid_params += function >= 122 && function <= 126;
 
         return;
 
@@ -1895,6 +2361,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
     p0 = teleport_cluster_parameter(commands, data, offset, 0, &size0);
     if (p0 == NULL) {
+        teleport_draw_probe.invalid_params += function >= 122 && function <= 126;
 
         return;
 
@@ -2004,6 +2471,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
                  * recursos de shader. Apenas a diretiva de perfil é traduzida;
                  * o compilador ainda informa construções incompatíveis.
                  */
+#ifndef __ANDROID__
                 if (g_str_has_prefix(source, "#version 320 es")) {
 
                     desktop_source =
@@ -2015,6 +2483,9 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
                     source_pointer = source;
 
                 }
+#else
+                source_pointer = source;
+#endif
 
                 external_source = teleport_gl_replace_all(
                     source_pointer,
@@ -2746,12 +3217,14 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
             case GL_PACK_SKIP_ROWS:
                 pixel_store->pack_skip_rows = value;
                 break;
+#ifndef __ANDROID__
             case GL_PACK_IMAGE_HEIGHT:
                 pixel_store->pack_image_height = value;
                 break;
             case GL_PACK_SKIP_IMAGES:
                 pixel_store->pack_skip_images = value;
                 break;
+#endif
             case GL_UNPACK_ALIGNMENT:
                 pixel_store->unpack_alignment = value;
                 break;
@@ -2821,7 +3294,11 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
-            glClear(ldl_le_p(p0));
+            GLbitfield mask = ldl_le_p(p0);
+            glClear(mask);
+            if (g_getenv("TELEPORT_DRAW_PROBE")) {
+                teleport_probe_gl_write(state, function, glGetError(), mask);
+            }
             teleport_gl_mark_rendered(
                 state, state->clear_color[0] != 0.0f ||
                        state->clear_color[1] != 0.0f ||
@@ -2834,15 +3311,11 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
     case 176: /* glBindFramebuffer */
         if (size0 >= 8) {
 
+            GLenum target = ldl_le_p(p0);
             uint32_t guest = ldl_le_p(p0 + 4);
-            TeleportGLGBuffer *gbuffer =
-                teleport_gl_lookup_gbuffer(
-                    state, state->active_guest_gbuffer);
-            GLuint framebuffer = guest == 0
-                ? (gbuffer != NULL
-                       ? gbuffer->framebuffer : state->gl_framebuffer)
-                : teleport_gl_lookup(
-                      state, state->gl_framebuffers, guest);
+            GLuint framebuffer = teleport_gl_framebuffer_name(state, guest);
+            gpointer key = GSIZE_TO_POINTER(
+                (gsize)(state->active_guest_context ?: 1));
 
             if (guest != 0 && framebuffer == 0) {
 
@@ -2853,13 +3326,21 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
-            glBindFramebuffer(ldl_le_p(p0), framebuffer);
-            state->gl_guest_framebuffer = guest;
-            g_hash_table_insert(
-                state->gl_context_framebuffers,
-                GSIZE_TO_POINTER(
-                    (gsize)(state->active_guest_context ?: 1)),
-                GUINT_TO_POINTER(guest));
+            glBindFramebuffer(target, framebuffer);
+            if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
+                state->gl_guest_framebuffer = guest;
+                g_hash_table_insert(state->gl_context_framebuffers, key,
+                                    GUINT_TO_POINTER(guest));
+            }
+            if (target == GL_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER) {
+                g_hash_table_insert(state->gl_context_read_framebuffers, key,
+                                    GUINT_TO_POINTER(guest));
+            }
+            if (target == GL_READ_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
+                TELEPORT_COMMIT_TRACE("fbo_bind", "target=%x guest=%u draw=%u ctx=%" PRIx64,
+                                      target, guest, state->gl_guest_framebuffer,
+                                      state->active_guest_context);
+            }
 
         }
 
@@ -3380,6 +3861,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
+            teleport_probe_gl_write(state, function, error, 0);
             teleport_gl_mark_rendered(state, error == GL_NO_ERROR);
 
         }
@@ -3422,6 +3904,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
+            teleport_probe_gl_write(state, function, error, 0);
             teleport_gl_mark_rendered(state, error == GL_NO_ERROR);
 
         }
@@ -3465,6 +3948,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
+            teleport_probe_gl_write(state, function, error, 0);
             teleport_gl_mark_rendered(state, error == GL_NO_ERROR);
 
         }
@@ -3507,6 +3991,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
+            teleport_probe_gl_write(state, function, error, 0);
             teleport_gl_mark_rendered(state, error == GL_NO_ERROR);
 
         }
@@ -3549,6 +4034,7 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
             }
 
+            teleport_probe_gl_write(state, function, error, 0);
             teleport_gl_mark_rendered(state, error == GL_NO_ERROR);
 
         }
@@ -3651,6 +4137,20 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
         break;
     default:
+#ifdef __ANDROID__
+        if (function != 10050 && function != 10051 && g_getenv("TELEPORT_DRAW_PROBE")) {
+            static uint64_t sampled[32];
+            static size_t used;
+            size_t i;
+            for (i = 0; i < used && sampled[i] != function; i++) {
+            }
+            if (i == used && used < G_N_ELEMENTS(sampled)) {
+                sampled[used++] = function;
+                fprintf(stderr, "teleport: unhandled GL cluster function=%" PRIu64 "\n",
+                        function);
+            }
+        }
+#endif
         break;
 
     }
@@ -3674,6 +4174,180 @@ static void teleport_execute_gl_cluster_record(TeleportExpressState *state, cons
 
 }
 
+#ifdef __ANDROID__
+static void teleport_log_cluster(TeleportExpressState *state);
+static void teleport_dispatch_call(TeleportExpressState *state);
+
+static bool teleport_probe_compose(TeleportExpressState *state,
+                                   const TeleportGLGBuffer *gbuffer)
+{
+    /* The fixture uses a paused, kernel-free ARM virt machine. */
+    const hwaddr address = 0x40100000;
+    const unsigned release_id = 5;
+    uint8_t bitmap[2052] = {0};
+    uint8_t layer[64] = {0};
+    struct iovec iov = {layer, sizeof(layer)};
+    VirtQueueElement payload = {.out_num = 1, .out_sg = &iov};
+    VirtIODevice *vdev = VIRTIO_DEVICE(state);
+    AddressSpace *original_dma = vdev->dma_as;
+
+    if (address_space_write(&address_space_memory, address,
+                            MEMTXATTRS_UNSPECIFIED, bitmap,
+                            sizeof(bitmap)) != MEMTX_OK) {
+        return false;
+    }
+    stl_le_p(layer, 1);
+    stl_le_p(layer + 4 + 12, TELEPORT_GUEST_WIDTH);
+    stl_le_p(layer + 4 + 16, TELEPORT_GUEST_HEIGHT);
+    stl_le_p(layer + 4 + 36, gbuffer->width);
+    stl_le_p(layer + 4 + 40, gbuffer->height);
+    stl_le_p(layer + 4 + 48, release_id);
+    stq_le_p(layer + 4 + 52, gbuffer->guest_id);
+
+    /* The simple PCI bus wires up its DMA address space after realization. */
+    vdev->dma_as = &address_space_memory;
+    state->sync_bitmap_addr = address;
+    state->sync_bitmap_size = sizeof(bitmap);
+    state->active_call_id = EXPRESS_DISPLAY_COMPOSE_LAYERS_CALL;
+    g_ptr_array_add(state->active_elements, NULL);
+    g_ptr_array_add(state->active_elements, &payload);
+    teleport_dispatch_call(state);
+    g_ptr_array_set_size(state->active_elements, 0);
+    state->active_call_id = 0;
+    state->sync_bitmap_addr = 0;
+    state->sync_bitmap_size = 0;
+    vdev->dma_as = original_dma;
+
+    return address_space_read(&address_space_memory, address,
+                              MEMTXATTRS_UNSPECIFIED, bitmap,
+                              sizeof(bitmap)) == MEMTX_OK &&
+           ldl_le_p(bitmap + 4) == (1U << release_id);
+}
+
+static bool teleport_pipeline_probe(TeleportExpressState *state,
+                                    const char *path, Error **errp)
+{
+    static const char *const sources[] = {
+        "#version 300 es\n"
+        "void main() {\n"
+        "  vec2 p = vec2(float((gl_VertexID << 1) & 2),"
+        "                float(gl_VertexID & 2));\n"
+        "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n",
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "out vec4 color;\n"
+        "void main() {\n"
+        "  color = gl_FragCoord.x < 48.0 ? vec4(1, 0, 0, 1)"
+        "                                : vec4(0, 1, 0, 1);\n"
+        "}\n",
+    };
+    const GLenum stages[] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+    const uint64_t gbuffer_id = UINT64_C(0x100000001);
+    const uint32_t guest_program = 7;
+    const uint32_t guest_fbo = 9;
+    const uint32_t guest_texture = 11;
+    const uint32_t records[][3] = {
+        {139, 8, 0}, {176, 8, 8}, {200, 20, 16},
+        {99, 16, 36}, {226, 4, 52}, {122, 12, 56},
+    };
+    uint8_t descriptors[G_N_ELEMENTS(records) * 32] = {0};
+    uint8_t args[68] = {0};
+    struct iovec iov[] = {{descriptors, sizeof(descriptors)}, {args, sizeof(args)}};
+    VirtQueueElement commands = {.out_num = 1, .out_sg = &iov[0]};
+    VirtQueueElement payload = {.out_num = 1, .out_sg = &iov[1]};
+    const char *failed = "allocate layer";
+    GLint linked;
+    GLuint program = 0;
+    TeleportGLGBuffer *gbuffer;
+
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        error_setg(errp, "Teleport pipeline probe requires a new output file");
+        return false;
+    }
+    gbuffer = teleport_gl_get_gbuffer(state, gbuffer_id, 96, 64);
+    if (!gbuffer) {
+        goto fail;
+    }
+    program = glCreateProgram();
+    failed = "compile shaders";
+    for (size_t i = 0; i < G_N_ELEMENTS(stages); i++) {
+        GLint compiled;
+        GLuint shader = glCreateShader(stages[i]);
+        glShaderSource(shader, 1, &sources[i], NULL);
+        glCompileShader(shader);
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled) {
+            glAttachShader(program, shader);
+        }
+        glDeleteShader(shader);
+        if (!compiled) {
+            goto fail;
+        }
+    }
+    glLinkProgram(program);
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    failed = "link shaders";
+    if (!linked) {
+        goto fail;
+    }
+    teleport_gl_insert(state, state->gl_programs, guest_program, program);
+    teleport_gl_insert(state, state->gl_textures, guest_texture, gbuffer->texture);
+    state->active_guest_gbuffer = gbuffer_id;
+    for (size_t i = 0; i < G_N_ELEMENTS(records); i++) {
+        uint8_t *record = descriptors + i * 32;
+        stq_le_p(record, (UINT64_C(1) << 32) | records[i][0]);
+        stq_le_p(record + 8, 1);
+        stq_le_p(record + 16, records[i][1]);
+        stq_le_p(record + 24, records[i][2]);
+    }
+    stl_le_p(args, 1);
+    stl_le_p(args + 4, guest_fbo);
+    stl_le_p(args + 8, GL_FRAMEBUFFER);
+    stl_le_p(args + 12, guest_fbo);
+    stl_le_p(args + 16, GL_FRAMEBUFFER);
+    stl_le_p(args + 20, GL_COLOR_ATTACHMENT0);
+    stl_le_p(args + 24, GL_TEXTURE_2D);
+    stl_le_p(args + 28, guest_texture);
+    stl_le_p(args + 44, gbuffer->width);
+    stl_le_p(args + 48, gbuffer->height);
+    stl_le_p(args + 52, guest_program);
+    stl_le_p(args + 56, GL_TRIANGLES);
+    stl_le_p(args + 64, 3);
+    state->active_call_id = TELEPORT_CLUSTER_CALL_ID;
+    g_ptr_array_add(state->active_elements, NULL);
+    g_ptr_array_add(state->active_elements, &commands);
+    g_ptr_array_add(state->active_elements, &payload);
+    teleport_log_cluster(state);
+    g_ptr_array_set_size(state->active_elements, 0);
+    state->active_call_id = 0;
+    failed = "mark layer drawn";
+    if (!gbuffer->rendered) {
+        goto fail;
+    }
+    failed = "publish compose completion";
+    if (!teleport_probe_compose(state, gbuffer)) {
+        goto fail;
+    }
+    failed = "publish preview";
+    if (!state->gl_scanout) {
+        goto fail;
+    }
+    fprintf(stderr, "TELEPORT_PIPELINE_OK %dx%d\n",
+            TELEPORT_PREVIEW_WIDTH, TELEPORT_PREVIEW_HEIGHT);
+    return true;
+
+fail:
+    if (program &&
+        dpy_gl_ctx_make_current(state->console, state->gl_context) == 0) {
+        glDeleteProgram(program);
+    }
+    teleport_gl_release_current(state);
+    error_setg(errp, "Teleport pipeline probe failed at: %s", failed);
+    return false;
+}
+#endif
+
 #endif
 
 static void teleport_log_cluster(TeleportExpressState *state) {
@@ -3682,13 +4356,20 @@ static void teleport_log_cluster(TeleportExpressState *state) {
     g_autoptr(GByteArray) data = NULL;
     size_t offset = 0;
     unsigned int record = 0;
+    unsigned int draw_records = 0;
+    unsigned int invalid_descriptors = 0;
+    const char *stop = "end";
 #ifdef CONFIG_OPENGL
     bool gl_ready = false;
 #endif
 
-    if ((state->active_call_id & 0xffffff) != TELEPORT_CLUSTER_CALL_ID ||
-        state->active_elements->len != 3) {
+    if ((state->active_call_id & 0xffffff) != TELEPORT_CLUSTER_CALL_ID) {
+        return;
+    }
 
+    if (state->active_elements->len != 3) {
+        TELEPORT_FRAME_TRACE("cluster_reject", "reason=arity elements=%u",
+                             state->active_elements->len);
         return;
 
     }
@@ -3698,12 +4379,14 @@ static void teleport_log_cluster(TeleportExpressState *state) {
     data = teleport_capture_element(
         g_ptr_array_index(state->active_elements, 2));
     if (commands == NULL || data == NULL) {
-
+        TELEPORT_FRAME_TRACE("cluster_reject", "reason=capture commands=%d data=%d",
+                             commands != NULL, data != NULL);
         return;
 
     }
 
 #ifdef CONFIG_OPENGL
+    teleport_draw_probe.clusters++;
     /*
      * Trocas de contexto SDL/WGL ocorrem na fronteira do cluster. Repetir
      * SDL_GL_MakeCurrent para cada registro causou dispatch nulo na transição
@@ -3735,6 +4418,7 @@ static void teleport_log_cluster(TeleportExpressState *state) {
         size_t descriptor_bytes;
 
         if ((call_id & 0xffffff) == TELEPORT_CLUSTER_CALL_ID) {
+            stop = "terminator";
 
             qemu_log_mask(LOG_GUEST_ERROR,
                           "teleport-express: cluster terminator offset=%zu\n",
@@ -3744,18 +4428,21 @@ static void teleport_log_cluster(TeleportExpressState *state) {
         }
 
         if (param_count > (SIZE_MAX - 16) / 16) {
-
+            stop = "descriptor_overflow";
             break;
 
         }
 
         descriptor_bytes = 16 + param_count * 16;
         if (descriptor_bytes > commands->len - offset) {
-
+            stop = "descriptor_truncated";
             break;
 
         }
 
+        if ((call_id & 0xffffff) >= 122 && (call_id & 0xffffff) <= 126) {
+            draw_records++;
+        }
         qemu_log_mask(LOG_GUEST_ERROR,
                       "teleport-express: cluster record=%u"
                       " call_id=0x%016" PRIx64
@@ -3770,6 +4457,7 @@ static void teleport_log_cluster(TeleportExpressState *state) {
             uint64_t data_offset = ldq_le_p(descriptor + 8);
             bool valid = data_offset <= data->len &&
                          size <= data->len - data_offset;
+            invalid_descriptors += !valid;
 
             qemu_log_mask(LOG_GUEST_ERROR,
                           "teleport-express: cluster record=%u"
@@ -3781,6 +4469,12 @@ static void teleport_log_cluster(TeleportExpressState *state) {
         }
 
 #ifdef CONFIG_OPENGL
+        teleport_draw_probe.records++;
+        unsigned function = call_id & 0xffffff;
+        if (function >= 122 && function <= 126) {
+            teleport_draw_probe.draw_records++;
+            teleport_draw_probe.no_context += !gl_ready;
+        }
         if (gl_ready) {
 
             teleport_execute_gl_cluster_record(
@@ -3800,12 +4494,15 @@ static void teleport_log_cluster(TeleportExpressState *state) {
             if (data_offset <= data->len && size >= 8 &&
                 size <= data->len - data_offset) {
 
+#ifdef CONFIG_OPENGL
                 if (gl_ready) {
 
                     teleport_gl_sync_signal(
                         state, ldq_le_p(data->data + data_offset));
 
-                } else {
+                } else
+#endif
+                {
 
                     teleport_sync_signal_id(
                         state, ldq_le_p(data->data + data_offset), true);
@@ -3823,12 +4520,15 @@ static void teleport_log_cluster(TeleportExpressState *state) {
             if (data_offset <= data->len && size >= 8 &&
                 size <= data->len - data_offset) {
 
+#ifdef CONFIG_OPENGL
                 if (gl_ready) {
 
                     teleport_gl_sync_wait(
                         state, ldq_le_p(data->data + data_offset));
 
-                } else {
+                } else
+#endif
+                {
 
                     teleport_sync_signal_id(
                         state, ldq_le_p(data->data + data_offset), true);
@@ -3882,11 +4582,22 @@ static void teleport_log_cluster(TeleportExpressState *state) {
 
     }
 
+#ifdef CONFIG_OPENGL
     if (gl_ready) {
 
         teleport_gl_release_current(state);
 
     }
+#endif
+
+    if (offset != commands->len && strcmp(stop, "end") == 0) {
+        stop = "short_tail";
+    }
+    TELEPORT_FRAME_TRACE("cluster_decode",
+                         "records=%u draws=%u invalid_descriptors=%u "
+                         "parsed=%zu bytes=%u stop=%s",
+                         record, draw_records, invalid_descriptors,
+                         offset, commands->len, stop);
 
     if (offset != commands->len) {
 
@@ -3998,6 +4709,33 @@ static bool teleport_sync_raise_irq(TeleportExpressState *state, uint32_t irq_id
 
 }
 
+static bool teleport_commit_trace_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        enabled = g_strcmp0(g_getenv("KURUMI_TELEPORT_COMMIT_TRACE"), "1") == 0;
+    }
+    return enabled;
+}
+
+static uint32_t teleport_sync_deliver_irq(TeleportExpressState *state,
+                                          uint32_t *mailbox)
+{
+    uint32_t irq_id;
+
+    if (state->input_irq_elements->len == 0) {
+        return 0;
+    }
+    irq_id = qatomic_xchg(mailbox, 0);
+    if (irq_id != 0 && !teleport_sync_raise_irq(state, irq_id, 48)) {
+        /* Do not overwrite a concurrent registration from the guest. */
+        qatomic_cmpxchg(mailbox, 0, irq_id);
+        return 0;
+    }
+    return irq_id;
+}
+
 static void teleport_sync_late_wake(void *opaque) {
 
     TeleportExpressState *state = opaque;
@@ -4013,21 +4751,7 @@ static void teleport_sync_late_wake(void *opaque) {
 
     }
 
-    /*
-     * HdiExpressComposition sinaliza a conclusão do próximo Apply pouco antes
-     * de ele entrar em read(/dev/express_sync). No KVM, o incremento do waiter
-     * do guest pode ficar visível logo após o exchange atômico do host,
-     * deixando um bit concluído sem IRQ. O backend Huawei usa um watcher
-     * assistido por evento nessa fronteira. Ele permanece ativo após a
-     * primeira conclusão do display porque o contador é compartilhado por
-     * express_sync e vários Apply podem ficar pendentes entre dispatches.
-     *
-     * São republicados os IDs concluídos e as palavras de alocação atual e
-     * seguinte, cada uma com 32 IDs. Concluir todo o bitmap de 16384 IDs faria
-     * consumidores ultrapassarem o produtor e exporia buffers parcialmente
-     * renderizados. O contador só é consumido quando o guest também rearma o
-     * buffer de IRQ one-shot.
-     */
+    /* A late waiter only needs the IRQ. The producer publishes each bit. */
     if (state->input_irq_elements->len != 0 &&
         state->sync_bitmap_size >= 2052) {
 
@@ -4039,55 +4763,21 @@ static void teleport_sync_late_wake(void *opaque) {
 
             irq_id = qatomic_read((uint32_t *)bitmap);
             if (irq_id != 0) {
-
-                /* Um novo express_sync começa pelo ID zero. */
-                qatomic_fetch_or((uint32_t *)(bitmap + 4), 1U);
-                for (uint32_t i = 0; i < state->sync_wake_count; i++) {
-
-                    uint32_t sync_id = state->sync_wake_ids[i];
-
-                    qatomic_fetch_or(
-                        (uint32_t *)(bitmap + 4 + (sync_id >> 5) * 4),
-                        1U << (sync_id & 31));
-
-                }
-
-                if (state->sync_wake_count != 0) {
-
-                    uint32_t latest_index =
-                        (state->sync_wake_next +
-                         TELEPORT_SYNC_WAKE_HISTORY - 1) %
-                        TELEPORT_SYNC_WAKE_HISTORY;
-                    uint32_t latest_id = state->sync_wake_ids[latest_index];
-
-                    qatomic_fetch_or(
-                        (uint32_t *)(bitmap + 4 + (latest_id >> 5) * 4),
-                        UINT32_MAX);
-                    qatomic_fetch_or(
-                        (uint32_t *)(bitmap + 4 +
-                                     (((latest_id >> 5) + 1) & 511) * 4),
-                        UINT32_MAX);
-
-                }
-
-                irq_id = qatomic_xchg((uint32_t *)bitmap, 0);
+                const uint32_t request_id = irq_id;
+                irq_id = teleport_sync_deliver_irq(state, (uint32_t *)bitmap);
+                TELEPORT_COMMIT_TRACE("irq_late", "request=%u delivered=%u",
+                                      request_id, irq_id);
 
             }
 
             address_space_unmap(vdev->dma_as, bitmap, mapped_size, true,
-                                irq_id != 0 ? 2052 : 0);
+                                irq_id != 0 ? sizeof(uint32_t) : 0);
 
         } else if (bitmap != NULL) {
 
             address_space_unmap(vdev->dma_as, bitmap, mapped_size, true, 0);
 
         }
-
-    }
-
-    if (irq_id != 0) {
-
-        teleport_sync_raise_irq(state, irq_id, 48);
 
     }
 
@@ -4107,19 +4797,6 @@ static void teleport_sync_schedule_late_wake(TeleportExpressState *state) {
     }
 
     timer_mod(state->sync_wake_timer, now + 5);
-
-}
-
-static void teleport_sync_track_completed_id(TeleportExpressState *state, uint32_t sync_id) {
-
-    state->sync_wake_ids[state->sync_wake_next] = sync_id;
-    state->sync_wake_next =
-        (state->sync_wake_next + 1) % TELEPORT_SYNC_WAKE_HISTORY;
-    if (state->sync_wake_count < TELEPORT_SYNC_WAKE_HISTORY) {
-
-        state->sync_wake_count++;
-
-    }
 
 }
 
@@ -4296,6 +4973,49 @@ void teleport_express_queue_touch(int x, int y, int client_width, int client_hei
 
 }
 
+static void teleport_native_touch_event(DeviceState *dev, QemuConsole *src,
+                                       InputEvent *event)
+{
+    TeleportExpressState *state = TELEPORT_EXPRESS(dev);
+    if (event->type == INPUT_EVENT_KIND_ABS) {
+        const InputMoveEvent *move = event->u.abs.data;
+        int value = CLAMP(move->value, INPUT_EVENT_ABS_MIN,
+                          INPUT_EVENT_ABS_MAX);
+        if (move->axis == INPUT_AXIS_X) {
+            state->touch_input_x = value;
+        } else if (move->axis == INPUT_AXIS_Y) {
+            state->touch_input_y = value;
+        }
+        state->touch_input_dirty |= state->touch_input_pressed;
+    } else if (event->type == INPUT_EVENT_KIND_BTN) {
+        const InputBtnEvent *button = event->u.btn.data;
+        if (button->button == INPUT_BUTTON_LEFT &&
+            button->down != state->touch_input_pressed) {
+            state->touch_input_pressed = button->down;
+            state->touch_input_dirty = true;
+        }
+    }
+}
+
+static void teleport_native_touch_sync(DeviceState *dev)
+{
+    TeleportExpressState *state = TELEPORT_EXPRESS(dev);
+    if (!state->touch_input_dirty) {
+        return;
+    }
+    state->touch_input_dirty = false;
+    teleport_express_queue_touch(state->touch_input_x, state->touch_input_y,
+                                 INPUT_EVENT_ABS_MAX, INPUT_EVENT_ABS_MAX,
+                                 state->touch_input_pressed);
+}
+
+static QemuInputHandler teleport_native_touch = {
+    .name = "Teleport touchscreen",
+    .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN,
+    .event = teleport_native_touch_event,
+    .sync = teleport_native_touch_sync,
+};
+
 /*
  * Compatibilidade de express_sync. O bitmap DMA de 2052 bytes e a ordem das
  * operações atômicas foram correlacionados entre express_sync_signal_id,
@@ -4308,6 +5028,7 @@ static uint32_t teleport_sync_signal_id(TeleportExpressState *state, uint32_t sy
     hwaddr mapped_size;
     uint32_t word;
     uint32_t irq_id;
+    uint32_t waiter = 0;
 
     if (sync_id >= 16384 || state->sync_bitmap_size < 2052) {
 
@@ -4353,20 +5074,48 @@ static uint32_t teleport_sync_signal_id(TeleportExpressState *state, uint32_t sy
 
     qatomic_fetch_or((uint32_t *)(bitmap + 4 + (sync_id >> 5) * 4),
                      1U << (sync_id & 31));
+    if (teleport_commit_trace_enabled()) {
+        waiter = qatomic_read((uint32_t *)bitmap);
+    }
     /*
      * A conclusão deve ser publicada antes de consumir o registro de IRQ do
      * waiter. Inverter a ordem perde um wakeup quando o guest arma a IRQ entre
      * o exchange e a atualização do bitmap.
      */
-    irq_id = qatomic_xchg((uint32_t *)bitmap, 0);
+    irq_id = teleport_sync_deliver_irq(state, (uint32_t *)bitmap);
     word = qatomic_read((uint32_t *)(bitmap + 4 +
                         (sync_id >> 5) * 4));
+    /*
+     * O IRQ só pode ser entregue quando um waiter já incrementou o
+     * mailbox (bitmap[0]). Quando não há waiter ainda (mailbox == 0) mas
+     * há um registro de IRQ do guest (registrations > 0), o IRQ fica
+     * pendente: agende o late_wake para entregá-lo assim que o waiter
+     * aparecer e incrementar o mailbox. Sem isso, um waiter que bloquear
+     * depois em express_sync_read nunca será acordado e o Commit do
+     * compositor travará após o primeiro frame.
+     */
+    bool deferred = (state->input_irq_elements->len != 0 && irq_id == 0);
     address_space_unmap(vdev->dma_as, bitmap, mapped_size, true, 2052);
+    TELEPORT_COMMIT_TRACE("publish", "sync=%u bitmap=%08x waiter=%u irq=%u deferred=%d registrations=%u",
+                          sync_id, word, waiter, irq_id, deferred,
+                          state->input_irq_elements->len);
 
-    if (irq_id != 0) {
-
-        teleport_sync_raise_irq(state, irq_id, 48);
-
+    if (deferred) {
+        static unsigned deferred_samples;
+        if (deferred_samples < 8 && g_getenv("TELEPORT_DRAW_PROBE")) {
+            fprintf(stderr, "teleport: deferred sync IRQ id=%u registrations=%u\n",
+                    sync_id, state->input_irq_elements->len);
+            deferred_samples++;
+        }
+        /*
+         * Sem waiter ainda (mailbox == 0) mas há registrations > 0.
+         * Entregar um IRQ imediatamente com o sync_id para desbloquear o
+         * write() do kernel que está esperando por uma conclusão. O late_wake
+         * ainda é agendado para entregar IRQs reais quando um waiter
+         * aparecer e incrementar o mailbox.
+         */
+        teleport_sync_raise_irq(state, sync_id, 48);
+        teleport_sync_schedule_late_wake(state);
     }
 
     if (verbose || irq_id != 0) {
@@ -4378,10 +5127,38 @@ static uint32_t teleport_sync_signal_id(TeleportExpressState *state, uint32_t sy
 
     }
 
-    teleport_sync_track_completed_id(state, sync_id);
     return irq_id;
 
 }
+
+#ifdef __ANDROID__
+static void teleport_sync_probe_waiter(void *opaque)
+{
+    TeleportExpressState *state = opaque;
+    VirtIODevice *vdev = VIRTIO_DEVICE(state);
+    const char *early_gate = g_getenv("KURUMI_TELEPORT_SYNC_EARLY_GATE");
+    bool early = early_gate && *early_gate;
+    uint8_t mailbox[4];
+
+    if (state->sync_bitmap_size >= 2052 && state->input_irq_elements->len &&
+        address_space_read(vdev->dma_as, state->sync_bitmap_addr,
+                           MEMTXATTRS_UNSPECIFIED, mailbox,
+                           sizeof(mailbox)) == MEMTX_OK &&
+        (early ? !ldl_le_p(mailbox) && g_file_test(early_gate, G_FILE_TEST_EXISTS)
+               : ldl_le_p(mailbox) != 0)) {
+        uint32_t irq = teleport_sync_signal_id(state, state->sync_probe_id, true);
+        if (early) {
+            TELEPORT_COMMIT_TRACE("probe_early", "sync=%u irq=%u", state->sync_probe_id, irq);
+            return;
+        }
+        TELEPORT_COMMIT_TRACE("probe_irq", "sync=%u irq=%u", state->sync_probe_id, irq);
+        if (irq) {
+            return;
+        }
+    }
+    timer_mod(state->sync_probe_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5);
+}
+#endif
 
 #ifdef CONFIG_OPENGL
 static void teleport_gl_sync_signal(TeleportExpressState *state, uint32_t sync_id) {
@@ -4439,6 +5216,7 @@ static void teleport_gl_sync_wait(TeleportExpressState *state, uint32_t sync_id)
  */
 static void teleport_dispatch_call(TeleportExpressState *state) {
 
+#ifdef CONFIG_OPENGL
     if (state->active_call_id == EXPRESS_EGL_CREATE_CONTEXT_CALL &&
         state->active_elements->len == 2) {
 
@@ -4561,6 +5339,8 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                 state->gl_context_framebuffers,
                 GSIZE_TO_POINTER((gsize)(guest_context ?: 1)),
                 GUINT_TO_POINTER(0));
+            g_hash_table_remove(state->gl_context_read_framebuffers,
+                GSIZE_TO_POINTER((gsize)(guest_context ?: 1)));
             if (g_hash_table_lookup(
                     state->gl_context_active_textures,
                     GSIZE_TO_POINTER((gsize)(guest_context ?: 1))) == NULL) {
@@ -4855,7 +5635,9 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                       old_texture, flags, image_cookie, error);
         teleport_gl_release_current(state);
 
-    } else if ((state->active_call_id == EXPRESS_SYNC_SIGNAL_CALL ||
+    } else
+#endif
+    if ((state->active_call_id == EXPRESS_SYNC_SIGNAL_CALL ||
          state->active_call_id == EXPRESS_GPU_SYNC_SIGNAL_CALL) &&
         state->active_elements->len == 2) {
 
@@ -4865,6 +5647,8 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
         if (parameter != NULL && parameter->len >= 8) {
 
             uint32_t sync_id = ldq_le_p(parameter->data);
+            TELEPORT_COMMIT_TRACE("signal_rpc", "sync=%u rpc=%" PRIx64,
+                                  sync_id, state->active_call_id);
 
 #ifdef CONFIG_OPENGL
             if (state->active_call_id == EXPRESS_GPU_SYNC_SIGNAL_CALL) {
@@ -4909,6 +5693,8 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
             ldq_le_p(parameter->data) < 16384) {
 
             uint32_t sync_id = ldq_le_p(parameter->data);
+            TELEPORT_COMMIT_TRACE("wait_rpc", "sync=%u rpc=%" PRIx64,
+                                  sync_id, state->active_call_id);
 
 #ifdef CONFIG_OPENGL
             if (state->active_call_id == EXPRESS_GPU_SYNC_WAIT_CALL) {
@@ -4952,6 +5738,38 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
         uint32_t signaled = 0;
         bool composed = false;
 
+        TELEPORT_FRAME_TRACE("compose_receive", "bytes=%u",
+                              layers ? layers->len : 0);
+
+#ifdef CONFIG_OPENGL
+        static unsigned compose_probe_count;
+        static bool reported_first_draw;
+        if (g_getenv("TELEPORT_DRAW_PROBE")) {
+            unsigned count = ++compose_probe_count;
+            bool first_draw = !reported_first_draw && teleport_draw_probe.draw_records != 0;
+            if (count <= 8 || (count & (count - 1)) == 0 || first_draw) {
+            fprintf(stderr, "teleport: draws compose=%u clusters=%u records=%u"
+                    " draw_records=%u no_context=%u invalid_params=%u"
+                    " no_index_buffer=%u no_vertex_buffer=%u"
+                    " onscreen=%" PRIu64 " offscreen=%" PRIu64 "\n",
+                    count, teleport_draw_probe.clusters,
+                    teleport_draw_probe.records, teleport_draw_probe.draw_records,
+                    teleport_draw_probe.no_context, teleport_draw_probe.invalid_params,
+                    teleport_draw_probe.no_index_buffer, teleport_draw_probe.no_vertex_buffer,
+                    state->gl_scanout_draws, state->gl_offscreen_draws);
+            }
+            reported_first_draw |= first_draw;
+        }
+#endif
+
+#ifdef __ANDROID__
+        static bool reported_compose;
+        if (!reported_compose) {
+            fprintf(stderr, "teleport: first compose request (%u bytes)\n",
+                    layers ? layers->len : 0);
+            reported_compose = true;
+        }
+#endif
         /*
          * A chamada 11 de express_display transporta:
          *
@@ -4973,24 +5791,19 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                 for (uint32_t i = 0; i < layer_count; i++) {
 
                     const uint8_t *layer = layers->data + 4 + i * 60;
-                    int destination_x = (int32_t)ldl_le_p(layer);
-                    int destination_y = (int32_t)ldl_le_p(layer + 4);
-                    int destination_width =
-                        (int32_t)ldl_le_p(layer + 12);
-                    int destination_height =
-                        (int32_t)ldl_le_p(layer + 16);
-                    int source_x = (int32_t)ldl_le_p(layer + 28);
-                    int source_y = (int32_t)ldl_le_p(layer + 32);
-                    int source_width = (int32_t)ldl_le_p(layer + 36);
-                    int source_height = (int32_t)ldl_le_p(layer + 40);
                     uint32_t release_sync_id = ldl_le_p(layer + 48);
-                    uint64_t gbuffer_id = ldq_le_p(layer + 52);
-
+                    TELEPORT_FRAME_TRACE("compose_layer", "layer=%u gbuffer=%" PRIx64 " acquire=%u release=%u",
+                                          i, ldq_le_p(layer + 52),
+                                          ldl_le_p(layer + 44), release_sync_id);
+#ifdef CONFIG_OPENGL
                     composed |= teleport_gl_blit_gbuffer(
-                        state, gbuffer_id,
-                        source_x, source_y, source_width, source_height,
-                        destination_x, destination_y,
-                        destination_width, destination_height, i == 0);
+                        state, ldq_le_p(layer + 52),
+                        (int32_t)ldl_le_p(layer + 28), (int32_t)ldl_le_p(layer + 32),
+                        (int32_t)ldl_le_p(layer + 36), (int32_t)ldl_le_p(layer + 40),
+                        (int32_t)ldl_le_p(layer), (int32_t)ldl_le_p(layer + 4),
+                        (int32_t)ldl_le_p(layer + 12), (int32_t)ldl_le_p(layer + 16),
+                        i == 0);
+#endif
                     teleport_sync_signal_id(state, release_sync_id, true);
                     signaled++;
 
@@ -5001,6 +5814,8 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                     teleport_present_clear_frame(state);
 
                 }
+                TELEPORT_FRAME_TRACE("compose_done", "layers=%u rendered=%d",
+                                      layer_count, composed);
 
             }
 
@@ -5044,6 +5859,7 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
 
         }
 
+#ifdef CONFIG_OPENGL
         if (request != NULL && request->len >= 40) {
 
             uint64_t next_gbuffer = ldq_le_p(request->data + 24);
@@ -5054,6 +5870,20 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
             TeleportGLGBuffer *gbuffer = teleport_gl_get_gbuffer(
                 state, next_gbuffer, width, height);
 
+            TELEPORT_FRAME_TRACE("swap", "gbuffer=%" PRIx64 " next=%" PRIx64
+                                  " width=%u height=%u ready=%d",
+                                  state->active_guest_gbuffer, next_gbuffer,
+                                  width, height, gbuffer != NULL);
+
+#ifdef __ANDROID__
+            static unsigned swap_samples;
+            if (swap_samples < 12 && !teleport_commit_trace_enabled()) {
+                fprintf(stderr, "teleport: swap buffer=0x%016" PRIx64
+                        " next=0x%016" PRIx64 " size=%ux%u\n",
+                        state->active_guest_gbuffer, next_gbuffer, width, height);
+                swap_samples++;
+            }
+#endif
             g_hash_table_insert(
                 state->gl_thread_gbuffers,
                 GSIZE_TO_POINTER((gsize)thread_key),
@@ -5069,12 +5899,15 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                     GSIZE_TO_POINTER(
                         (gsize)(state->active_guest_context ?: 1)),
                     GUINT_TO_POINTER(0));
+                g_hash_table_remove(state->gl_context_read_framebuffers,
+                    GSIZE_TO_POINTER((gsize)(state->active_guest_context ?: 1)));
 
             }
 
             teleport_gl_release_current(state);
 
         }
+#endif
 
         stq_le_p(latency, 2000);
         surface_written = teleport_write_element(surface_result, surface,
@@ -5087,6 +5920,7 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                       " latency_us=2000 written={%zu,%zu}\n",
                       ldq_le_p(surface), surface_written, latency_written);
 
+#ifdef CONFIG_OPENGL
     } else if (state->active_call_id == EXPRESS_GPU_QUEUE_BUFFER_CALL &&
         state->active_elements->len == 2) {
 
@@ -5126,6 +5960,7 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
 
         }
 
+#endif
     } else if (state->active_call_id == EXPRESS_GPU_QUERY_HASH_SIZE_CALL &&
         state->active_elements->len == 2) {
 
@@ -5220,18 +6055,18 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
          * geometria lógica e física 1344x2772 e tipo 4.
          */
         stl_le_p(result, 0);
-        stl_le_p(result + 4, 1344);
-        stl_le_p(result + 8, 2772);
-        stl_le_p(result + 12, 1344);
-        stl_le_p(result + 16, 2772);
+        stl_le_p(result + 4, TELEPORT_GUEST_WIDTH);
+        stl_le_p(result + 8, TELEPORT_GUEST_HEIGHT);
+        stl_le_p(result + 12, TELEPORT_GUEST_WIDTH);
+        stl_le_p(result + 16, TELEPORT_GUEST_HEIGHT);
         stl_le_p(result + 20, 4);
         stl_le_p(result + 24, 0);
         written = teleport_write_element(parameter, result, sizeof(result));
         qemu_log_mask(LOG_GUEST_ERROR,
                       "teleport-express: express_display get config"
-                      " result={id=0,size=1344x2772,type=4}"
+                      " result={id=0,size=%dx%d,type=4}"
                       " written=%zu\n",
-                      written);
+                      TELEPORT_GUEST_WIDTH, TELEPORT_GUEST_HEIGHT, written);
 
     }
 
@@ -5561,7 +6396,9 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
                       "teleport-express: glGetShaderiv"
                       " shader=%u pname=0x%x result=%u written=%zu\n",
                       shader, pname, value, written);
+#ifdef CONFIG_OPENGL
         teleport_gl_release_current(state);
+#endif
 
     } else if (state->active_call_id ==
                    EXPRESS_GL_GET_INTERNALFORMAT_IV_CALL &&
@@ -5581,6 +6418,35 @@ static void teleport_dispatch_call(TeleportExpressState *state) {
 
         }
 
+#ifdef __ANDROID__
+        if (request != NULL && request->len >= 16) {
+            GLenum target = ldl_le_p(request->data);
+            GLenum format = ldl_le_p(request->data + 4);
+            uint32_t requested = ldl_le_p(request->data + 12);
+            GLint values[64] = { 0 };
+            uint8_t reply[sizeof(values)];
+            uint32_t count = MIN(requested, G_N_ELEMENTS(values));
+
+            if (count && teleport_gl_init(state) &&
+                dpy_gl_ctx_make_current(state->console, state->gl_context) == 0) {
+                glGetError();
+                glGetInternalformativ(target, format, pname, count, values);
+                if (glGetError() != GL_NO_ERROR) {
+                    memset(values, 0, sizeof(values));
+                }
+                teleport_gl_release_current(state);
+            }
+            for (uint32_t i = 0; i < count; i++) {
+                stl_le_p(reply + i * sizeof(uint32_t), values[i]);
+            }
+            written = teleport_write_element(parameter, reply, count * sizeof(uint32_t));
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "teleport-express: GLES internal format target=0x%x"
+                          " format=0x%x pname=0x%x result=%d written=%zu\n",
+                          target, format, pname, values[0], written);
+            return;
+        }
+#endif
         /*
          * A primeira consulta observada é GL_NUM_SAMPLE_COUNTS. Anunciar uma
          * entrada suportada mantém válida a sondagem de capacidades GLES.
@@ -5723,6 +6589,15 @@ static void teleport_output_handle(VirtIODevice *vdev, VirtQueue *vq) {
 
             if (state->active_param_count == 0) {
 
+                if (teleport_commit_trace_enabled()) {
+                    TELEPORT_FRAME_TRACE("queue_immediate",
+                                         "seq=%" PRIu64 " call=%" PRIx64
+                                         " in_bytes=%zu out_bytes=%zu",
+                                         (uint64_t)state->output_sequence,
+                                         state->active_call_id,
+                                         iov_size(elem->in_sg, elem->in_num),
+                                         iov_size(elem->out_sg, elem->out_num));
+                }
                 virtqueue_push(vq, elem, 1);
                 g_free(elem);
                 virtio_notify(vdev, vq);
@@ -5741,6 +6616,15 @@ static void teleport_output_handle(VirtIODevice *vdev, VirtQueue *vq) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "teleport-express: unexpected element while"
                           " completing call; recovering queue\n");
+            if (teleport_commit_trace_enabled()) {
+                TELEPORT_FRAME_TRACE("queue_recover",
+                                     "seq=%" PRIu64 " call=%" PRIx64
+                                     " in_bytes=%zu out_bytes=%zu",
+                                     (uint64_t)state->output_sequence,
+                                     state->active_call_id,
+                                     iov_size(elem->in_sg, elem->in_num),
+                                     iov_size(elem->out_sg, elem->out_num));
+            }
             virtqueue_push(vq, elem, 1);
             g_free(elem);
             virtio_notify(vdev, vq);
@@ -5756,6 +6640,25 @@ static void teleport_output_handle(VirtIODevice *vdev, VirtQueue *vq) {
 
     }
 
+}
+
+static void teleport_poll_output(void *opaque)
+{
+    TeleportExpressState *state = opaque;
+    VirtIODevice *vdev = VIRTIO_DEVICE(state);
+    VirtQueue *vq = state->output_vq;
+
+    /* Async DGLES calls can enqueue descriptors without kicking the queue. */
+    if (!virtio_device_disabled(vdev) &&
+        virtio_device_started(vdev, vdev->status) &&
+        virtio_queue_ready(vq) && !virtio_queue_empty(vq)) {
+        TELEPORT_COMMIT_TRACE("output_poll", "sequence=%" PRIu64,
+                              state->output_sequence);
+        teleport_output_handle(vdev, vq);
+    }
+
+    timer_mod(state->output_poll_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 8);
 }
 
 static void teleport_input_handle(VirtIODevice *vdev, VirtQueue *vq) {
@@ -5811,6 +6714,14 @@ static void teleport_input_handle(VirtIODevice *vdev, VirtQueue *vq) {
                 device_id == TELEPORT_KEYBOARD_DEVICE_ID ||
                 device_id == TELEPORT_TOUCH_DEVICE_ID ||
                 device_id == TELEPORT_SYNC_DEVICE_ID;
+#ifdef __ANDROID__
+            if (device_id == TELEPORT_BRIDGE_DEVICE_ID &&
+                state->input_active_elements->len == 1) {
+                /* A bridge idle deve aguardar um evento, não rearmar em loop. */
+                irq_elements = state->bridge_irq_elements;
+                known_irq_device = true;
+            }
+#endif
             bool retain =
                 function == TELEPORT_REGISTER_IRQ_CALL && known_irq_device;
 
@@ -5849,6 +6760,8 @@ static void teleport_input_handle(VirtIODevice *vdev, VirtQueue *vq) {
 
                     state->sync_bitmap_addr = dma_addr;
                     state->sync_bitmap_size = dma_size;
+                    TELEPORT_COMMIT_TRACE("register_dma", "bytes=%" PRIu64,
+                                          dma_size);
 
                 }
 
@@ -5907,10 +6820,12 @@ static void teleport_input_handle(VirtIODevice *vdev, VirtQueue *vq) {
 
                     teleport_keyboard_try_deliver(state);
 
-                } else if (device_id == TELEPORT_SYNC_DEVICE_ID &&
-                           state->sync_wake_pending) {
-
-                    teleport_sync_schedule_late_wake(state);
+                } else if (device_id == TELEPORT_SYNC_DEVICE_ID) {
+                    TELEPORT_COMMIT_TRACE("register_irq", "elements=%u late_pending=%d",
+                                          irq_elements->len, state->sync_wake_pending);
+                    if (state->sync_wake_pending) {
+                        teleport_sync_schedule_late_wake(state);
+                    }
 
                 }
 
@@ -5954,10 +6869,22 @@ static void teleport_device_realize(DeviceState *dev, Error **errp) {
     state->input_irq_elements = g_ptr_array_new();
     state->keyboard_irq_elements = g_ptr_array_new();
     state->touch_irq_elements = g_ptr_array_new();
+    state->bridge_irq_elements = g_ptr_array_new();
     state->keyboard_events = g_queue_new();
     state->touch_events = g_queue_new();
     state->sync_wake_timer = timer_new_ms(
         QEMU_CLOCK_VIRTUAL, teleport_sync_late_wake, state);
+#ifdef __ANDROID__
+    const char *probe_sync_id = g_getenv("KURUMI_TELEPORT_SYNC_PROBE");
+    if (g_strcmp0(probe_sync_id, "0") == 0 || g_strcmp0(probe_sync_id, "1") == 0) {
+        state->sync_probe_id = probe_sync_id[0] - '0';
+        state->sync_probe_timer = timer_new_ms(
+            QEMU_CLOCK_VIRTUAL, teleport_sync_probe_waiter, state);
+        timer_mod(state->sync_probe_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+    }
+#endif
+#ifdef CONFIG_OPENGL
     state->gl_programs = g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_shaders = g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_external_programs =
@@ -5985,6 +6912,8 @@ static void teleport_device_realize(DeviceState *dev, Error **errp) {
     state->gl_context_programs =
         g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_context_framebuffers =
+        g_hash_table_new(g_direct_hash, g_direct_equal);
+    state->gl_context_read_framebuffers =
         g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_context_vertex_arrays =
         g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -6018,24 +6947,51 @@ static void teleport_device_realize(DeviceState *dev, Error **errp) {
         g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_gbuffers =
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    state->gl_texture_gbuffers = g_hash_table_new(g_direct_hash, g_direct_equal);
     state->gl_thread_gbuffers =
         g_hash_table_new(g_direct_hash, g_direct_equal);
+#endif
     state->clear_color[3] = 1.0f;
     state->output_vq = virtio_add_queue(vdev, TELEPORT_EXPRESS_QUEUE_SIZE,
                                         teleport_output_handle);
     state->input_vq = virtio_add_queue(vdev, TELEPORT_EXPRESS_QUEUE_SIZE,
                                        teleport_input_handle);
+    if (g_strcmp0(g_getenv("KURUMI_TELEPORT_POLL_OUTPUT"), "1") == 0) {
+        state->output_poll_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                               teleport_poll_output, state);
+        timer_mod(state->output_poll_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 8);
+    }
     state->console = graphic_console_init(dev, 0, &teleport_gfx_ops, state);
     qemu_console_resize(state->console, TELEPORT_PREVIEW_WIDTH,
                         TELEPORT_PREVIEW_HEIGHT);
     teleport_primary_state = state;
+    if (g_strcmp0(g_getenv("KURUMI_TELEPORT_NATIVE_TOUCH"), "1") == 0) {
+        state->touch_input = qemu_input_handler_register(
+            dev, &teleport_native_touch);
+    }
 
+#ifdef __ANDROID__
+    if (g_strcmp0(g_getenv("KURUMI_TELEPORT_PIPELINE_PROBE"), "1") == 0) {
+        const char *path = g_getenv("TELEPORT_LIVE_PREVIEW");
+        if (!path || !*path) {
+            error_setg(errp, "Teleport pipeline probe requires TELEPORT_LIVE_PREVIEW");
+        } else {
+            teleport_pipeline_probe(state, path, errp);
+        }
+    }
+#endif
 }
 
 static void teleport_device_unrealize(DeviceState *dev) {
 
     TeleportExpressState *state = TELEPORT_EXPRESS(dev);
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+
+    if (state->touch_input) {
+        qemu_input_handler_unregister(state->touch_input);
+        state->touch_input = NULL;
+    }
 
     if (teleport_primary_state == state) {
 
@@ -6045,6 +7001,15 @@ static void teleport_device_unrealize(DeviceState *dev) {
 
     timer_free(state->sync_wake_timer);
     state->sync_wake_timer = NULL;
+    if (state->output_poll_timer) {
+        timer_free(state->output_poll_timer);
+        state->output_poll_timer = NULL;
+    }
+#ifdef __ANDROID__
+    if (state->sync_probe_timer) {
+        timer_free(state->sync_probe_timer);
+    }
+#endif
     for (unsigned int i = 0; i < state->active_elements->len; i++) {
 
         g_free(g_ptr_array_index(state->active_elements, i));
@@ -6085,6 +7050,10 @@ static void teleport_device_unrealize(DeviceState *dev) {
 
     g_ptr_array_unref(state->touch_irq_elements);
     state->touch_irq_elements = NULL;
+    for (unsigned int i = 0; i < state->bridge_irq_elements->len; i++) {
+        g_free(g_ptr_array_index(state->bridge_irq_elements, i));
+    }
+    g_clear_pointer(&state->bridge_irq_elements, g_ptr_array_unref);
     g_queue_free_full(state->keyboard_events, g_free);
     state->keyboard_events = NULL;
     g_queue_free_full(state->touch_events, g_free);
@@ -6098,7 +7067,9 @@ static void teleport_device_unrealize(DeviceState *dev) {
         dpy_gl_ctx_make_current(state->console, state->gl_context);
         if (state->gl_scanout) {
 
+#ifndef __ANDROID__
             dpy_gl_scanout_disable(state->console);
+#endif
 
         }
 
@@ -6127,6 +7098,13 @@ static void teleport_device_unrealize(DeviceState *dev) {
             glDeleteFramebuffers(1, &state->gl_framebuffer);
 
         }
+
+#ifdef __ANDROID__
+        if (state->gl_preview_framebuffer != 0) {
+            glDeleteFramebuffers(1, &state->gl_preview_framebuffer);
+            glDeleteRenderbuffers(1, &state->gl_preview_color);
+        }
+#endif
 
         if (state->gl_vertex_array != 0) {
 
@@ -6162,6 +7140,7 @@ static void teleport_device_unrealize(DeviceState *dev) {
     g_clear_pointer(&state->gl_context_array_buffers, g_hash_table_unref);
     g_clear_pointer(&state->gl_context_programs, g_hash_table_unref);
     g_clear_pointer(&state->gl_context_framebuffers, g_hash_table_unref);
+    g_clear_pointer(&state->gl_context_read_framebuffers, g_hash_table_unref);
     g_clear_pointer(&state->gl_context_vertex_arrays, g_hash_table_unref);
     g_clear_pointer(&state->gl_context_clear_colors, g_hash_table_unref);
     g_clear_pointer(&state->gl_context_viewports, g_hash_table_unref);
@@ -6180,6 +7159,7 @@ static void teleport_device_unrealize(DeviceState *dev) {
     g_clear_pointer(&state->gl_thread_external_texture_bindings,
                     g_hash_table_unref);
     g_clear_pointer(&state->gl_sync_fences, g_hash_table_unref);
+    g_clear_pointer(&state->gl_texture_gbuffers, g_hash_table_unref);
     g_clear_pointer(&state->gl_gbuffers, g_hash_table_unref);
     g_clear_pointer(&state->gl_thread_gbuffers, g_hash_table_unref);
     graphic_console_close(state->console);
@@ -6214,6 +7194,14 @@ static void teleport_device_class_init(ObjectClass *klass, void *data) {
     DeviceClass *dc = DEVICE_CLASS(klass);
     VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
 
+#ifdef __ANDROID__
+    if (g_strcmp0(g_getenv("KURUMI_COMPACT_GUEST_DISPLAY"), "1") == 0) {
+        teleport_guest_width = 672;
+        teleport_guest_height = 1386;
+        fprintf(stderr, "teleport: compact guest display %dx%d\n",
+                teleport_guest_width, teleport_guest_height);
+    }
+#endif
     dc->vmsd = &vmstate_teleport_express;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     vdc->realize = teleport_device_realize;
