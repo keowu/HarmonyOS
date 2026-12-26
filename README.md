@@ -30,6 +30,8 @@ Review the [Linux](install.sh) or [Windows](install.ps1) installer before runnin
 
 The [Android ARM64 app](android/) is under active development. HarmonyOS NEXT boots and reaches the launcher in testing, but the Android preview is not yet fully stable.
 
+## Screenshots
+
 <details>
 <summary>More screenshots</summary>
 
