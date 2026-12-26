@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 're.keowu.kurumi.emulator'
+    compileSdk 35
+    defaultConfig {
+        applicationId 're.keowu.kurumi.emulator.enginecheck'
+        minSdk 30
+        targetSdk 35
+        versionCode 1
+        versionName '0.1-dev'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    sourceSets.debug.assets.srcDir layout.buildDirectory.dir('generated/engine/assets')
+    sourceSets.debug.jniLibs.srcDir layout.buildDirectory.dir('generated/engine/jniLibs')
+    packaging.jniLibs.useLegacyPackaging = true
+}
+
+def engineDirectory = providers.gradleProperty('kurumiEngineDir')
+def bundleEngine = tasks.register('bundleEngine', Sync) {
+    into layout.buildDirectory.dir('generated/engine')
+    def engine = engineDirectory.map { file(it) }
+    def artifacts = [
+        'qemu-system-aarch64': 'libkurumi-qemu.so',
+        'qemu-img': 'libkurumi-img.so',
+        'libc++_shared.so': 'libc++_shared.so'
+    ]
+    artifacts.each { name, library ->
+        from(engine.map { new File(it, name) }) {
+            into 'jniLibs/arm64-v8a'
+            rename { library }
+        }
+    }
+    from(engine.map { new File(it, 'smoke-guest.bin') }) { into 'assets' }
+    doFirst {
+        if (!engineDirectory.isPresent()) {
+            throw new GradleException('Set -PkurumiEngineDir to the native build directory')
+        }
+        (artifacts.keySet() + ['smoke-guest.bin']).each { name ->
+            if (!new File(engine.get(), name).isFile()) {
+                throw new GradleException("Missing engine artifact: " + name)
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn bundleEngine }
+androidComponents {
+    beforeVariants(selector().withBuildType('release')) { it.enable = false }
+}
