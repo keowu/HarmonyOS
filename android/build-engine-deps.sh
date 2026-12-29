@@ -33,6 +33,8 @@ fetch https://www.cairographics.org/releases/pixman-0.44.2.tar.gz \
     6349061ce1a338ab6952b92194d1b0377472244208d47ff25bef86fc71973466
 fetch https://codeload.github.com/frida/proxy-libintl/tar.gz/0.4 \
     13ef3eea0a3bc0df55293be368dfbcff5a8dd5f4759280f28e030d1494a5dffb
+fetch https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.7.0/libslirp-v4.7.0.tar.gz \
+    9398f0ec5a581d4e1cd6856b88ae83927e458d643788c3391a39e61b75db3d3b
 mkdir -p glib-2.80.5/subprojects/proxy-libintl
 cp -R proxy-libintl-0.4/. glib-2.80.5/subprojects/proxy-libintl/
 
@@ -69,4 +71,5 @@ build_meson() {
 build_meson glib-2.80.5 -Dtests=false -Dnls=disabled -Dlibmount=disabled -Dselinux=disabled \
     -Dintrospection=disabled -Dlibelf=disabled
 build_meson pixman-0.44.2 -Dtests=disabled -Ddemos=disabled
+build_meson libslirp-v4.7.0
 printf 'Android ARM64 dependencies installed in %s\n' "$prefix"
