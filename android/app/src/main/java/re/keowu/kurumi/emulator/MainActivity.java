@@ -1,10 +1,6 @@
 package re.keowu.kurumi.emulator;
 
 import android.app.Activity;
-import android.graphics.Matrix;
-import android.view.MotionEvent;
-import android.view.ViewConfiguration;
-import android.widget.ImageView;
 import android.os.Bundle;
 import android.widget.Button;
 import android.widget.ArrayAdapter;
@@ -25,8 +21,7 @@ public final class MainActivity extends Activity {
     private Thread worker;
     private Thread downloadWorker;
     private Runnable guestListener;
-    private Thread tapWorker;
-    private Path guestInput;
+    private GuestScreen guestScreen;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -90,12 +85,13 @@ public final class MainActivity extends Activity {
         stop.setText("Stop HarmonyOS");
         stop.setEnabled(false);
         content.addView(stop);
-        android.widget.ImageView frame = new android.widget.ImageView(this);
-        frame.setAdjustViewBounds(true);
-        frame.setMaxHeight(getResources().getDisplayMetrics().heightPixels * 2 / 3);
+        GuestScreen frame = new GuestScreen(this);
+        guestScreen = frame;
+        frame.setVisibility(android.view.View.GONE);
         frame.setContentDescription("HarmonyOS display");
-        content.addView(frame);
-        addGuestGestures(frame, status);
+        content.addView(frame, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            getResources().getDisplayMetrics().heightPixels * 2 / 3));
 
         Path library = getFilesDir().toPath().resolve("images");
         try (InputStream input = getAssets().open("downloads.json")) {
@@ -138,10 +134,11 @@ public final class MainActivity extends Activity {
             else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             String message = EngineHost.status;
             if (message != null) status.setText(message);
-            boolean first = guestInput == null;
-            guestInput = running ? EngineHost.monitor : null;
-            frame.setImageBitmap(EngineHost.frame);
-            if (first && guestInput != null) frame.post(() -> frame.requestRectangleOnScreen(
+            boolean visible = running && EngineHost.still() != null;
+            boolean first = visible && frame.getVisibility() != android.view.View.VISIBLE;
+            frame.setVisibility(visible ? android.view.View.VISIBLE : android.view.View.GONE);
+            frame.refresh();
+            if (first) frame.post(() -> frame.requestRectangleOnScreen(
                 new android.graphics.Rect(0, 0, frame.getWidth(), frame.getHeight()), true));
         };
         boot.setOnClickListener(view -> {
@@ -200,56 +197,6 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void addGuestGestures(ImageView frame, TextView result) {
-        float[] down = new float[2];
-        int slop = ViewConfiguration.get(this).getScaledTouchSlop();
-        frame.setOnTouchListener((view, event) -> {
-            Path monitor = guestInput;
-            if (monitor == null || frame.getDrawable() == null) return false;
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                down[0] = event.getX();
-                down[1] = event.getY();
-                frame.getParent().requestDisallowInterceptTouchEvent(true);
-                return true;
-            }
-            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL
-                || event.getActionMasked() == MotionEvent.ACTION_UP) {
-                frame.getParent().requestDisallowInterceptTouchEvent(false);
-            }
-            if (event.getActionMasked() == MotionEvent.ACTION_UP && tapWorker == null) {
-                Matrix inverse = new Matrix();
-                if (!frame.getImageMatrix().invert(inverse)) return true;
-                boolean swipe = Math.hypot(event.getX() - down[0], event.getY() - down[1]) > slop;
-                float[] points = {down[0], down[1], event.getX(), event.getY()};
-                inverse.mapPoints(points);
-                float width = frame.getDrawable().getIntrinsicWidth();
-                float height = frame.getDrawable().getIntrinsicHeight();
-                float x = points[0] / width;
-                float y = points[1] / height;
-                if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
-                    if (!swipe) frame.performClick();
-                    tapWorker = new Thread(() -> {
-                        String failure = null;
-                        try {
-                            GuestPreviewInput.gesture(monitor, x, y, points[2] / width, points[3] / height, swipe);
-                        } catch (Exception error) {
-                            failure = "Guest input unavailable: " + error.getMessage();
-                        }
-                        String message = failure;
-                        runOnUiThread(() -> {
-                            tapWorker = null;
-                            if (!isDestroyed() && monitor.equals(guestInput) && message != null) {
-                                result.setText(message);
-                            }
-                        });
-                    }, "kurumi-guest-input");
-                    tapWorker.start();
-                }
-            }
-            return true;
-        });
-    }
-
     @Override protected void onStart() {
         super.onStart();
         EngineHost.attach(guestListener);
@@ -263,7 +210,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if (worker != null) worker.interrupt();
         if (downloadWorker != null) downloadWorker.interrupt();
-        if (tapWorker != null) tapWorker.interrupt();
+        if (guestScreen != null) guestScreen.release();
         super.onDestroy();
     }
 }

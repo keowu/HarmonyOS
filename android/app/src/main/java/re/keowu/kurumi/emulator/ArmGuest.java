@@ -28,7 +28,7 @@ final class ArmGuest {
         + "express_sensor_init,express_motion_init,express_camera_init,express_mic_init";
 
     static String run(Context context, Path image, Consumer<String> status,
-                      BiConsumer<Bitmap, Path> preview) throws Exception {
+                      BiConsumer<Bitmap, Path> preview, Consumer<GuestFrameBuffer> frameSource) throws Exception {
         Path instance = ArmImagePreparation.prepare(context, image);
         try (FileChannel channel = FileChannel.open(instance.resolve("boot.lock"),
                  StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -36,7 +36,7 @@ final class ArmGuest {
             if (lock == null) throw new IOException("This instance is already running");
             Path session = Files.createTempDirectory(context.getCacheDir().toPath(), "arm-");
             try {
-                return boot(context, image, instance, session, status, preview);
+                return boot(context, image, instance, session, status, preview, frameSource);
             } finally {
                 try (DirectoryStream<Path> entries = Files.newDirectoryStream(session)) {
                     for (Path entry : entries) Files.deleteIfExists(entry);
@@ -47,7 +47,7 @@ final class ArmGuest {
     }
 
     private static String boot(Context context, Path image, Path instance, Path session,
-                               Consumer<String> status, BiConsumer<Bitmap, Path> preview) throws Exception {
+                               Consumer<String> status, BiConsumer<Bitmap, Path> preview, Consumer<GuestFrameBuffer> frameSource) throws Exception {
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         manager.getMemoryInfo(memory);
@@ -61,6 +61,7 @@ final class ArmGuest {
             Files.copy(asset, tree);
         }
         Path monitor = session.resolve("input.sock");
+        Path touch = session.resolve("touch.sock");
         Path bmp = session.resolve("live.bmp");
         Path rgba = session.resolve("preview.rgba");
         Path initrd = session.resolve("ramdisk.img");
@@ -74,7 +75,8 @@ final class ArmGuest {
             "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
             "-dtb", tree.toString(), "-kernel", image.resolve("kernel").toString(),
             "-initrd", initrd.toString(), "-append", COMMAND_LINE,
-            "-qmp", "unix:" + monitor + ",server=on,wait=off", "-device", "teleport",
+            "-qmp", "unix:" + monitor + ",server=on,wait=off",
+            "-qmp", "unix:" + touch + ",server=on,wait=off", "-device", "teleport",
             "-audiodev", "none,id=silent", "-device", "intel-hda", "-device", "hda-output,audiodev=silent"));
         String[] disks = {"system", "vendor", "sys_prod", "userdata.qcow2"};
         for (int i = 0; i < disks.length; i++) {
@@ -134,15 +136,14 @@ final class ArmGuest {
                         if (bitmap != null) {
                             if (displayed == null) {
                                 frames.enable(bitmap);
+                                frameSource.accept(frames);
                                 status.accept("HarmonyOS running");
                             }
                             displayed = update;
-                            preview.accept(bitmap, monitor);
+                            preview.accept(bitmap, touch);
                         }
                     }
                 }
-                Bitmap shared = frames.poll();
-                if (shared != null) preview.accept(shared, monitor);
             }
             return "QEMU exited (" + process.exitValue() + "); see serial.log";
         } finally {

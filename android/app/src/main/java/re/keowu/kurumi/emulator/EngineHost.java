@@ -15,8 +15,13 @@ final class EngineHost {
     private static Runnable listener;
     private static boolean stopping;
     static volatile String status;
-    static volatile Bitmap frame;
-    static volatile Path monitor;
+    private static volatile Bitmap frame;
+    private static volatile GuestFrameBuffer frames;
+    private static volatile Path monitor;
+
+    static Bitmap still() { return frame; }
+    static GuestFrameBuffer frames() { return frames; }
+    static Path touchSocket() { return monitor; }
 
     private EngineHost() {}
 
@@ -26,6 +31,7 @@ final class EngineHost {
     static void start(Context app, Path library, JSONObject image) {
         if (running()) return;
         frame = null;
+        frames = null;
         monitor = null;
         status = "Starting HarmonyOS...";
         stopping = false;
@@ -40,7 +46,7 @@ final class EngineHost {
                         frame = bitmap;
                         monitor = socket;
                         changed();
-                    });
+                    }, buffer -> frames = buffer);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (Exception failure) {
@@ -49,6 +55,8 @@ final class EngineHost {
                 String outcome = result;
                 MAIN.post(() -> {
                     worker = null;
+                    frames = null;
+                    frame = null;
                     monitor = null;
                     status = stopping ? "HarmonyOS stopped" : outcome;
                     stopping = false;

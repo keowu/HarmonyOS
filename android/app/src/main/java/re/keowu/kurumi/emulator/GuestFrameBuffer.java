@@ -22,7 +22,7 @@ final class GuestFrameBuffer implements AutoCloseable {
         this.path = path;
     }
 
-    void enable(Bitmap first) {
+    synchronized void enable(Bitmap first) {
         width = first.getWidth();
         height = first.getHeight();
         int size = 8 + width * height * 4;
@@ -36,25 +36,55 @@ final class GuestFrameBuffer implements AutoCloseable {
         }
     }
 
+    synchronized boolean enabled() {
+        return data != null;
+    }
+
+    synchronized int width() {
+        return width;
+    }
+
+    synchronized int height() {
+        return height;
+    }
+
+    /** Allocates a Bitmap per new frame; prefer {@link #pollInto(Bitmap)}. */
     Bitmap poll() {
-        if (data == null) return null;
+        Bitmap bitmap;
+        synchronized (this) {
+            if (data == null) return null;
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        }
+        bitmap.setHasAlpha(false);
+        return pollInto(bitmap) ? bitmap : null;
+    }
+
+    /**
+     * Copies a frame newer than the last one into {@code target} (same size,
+     * ARGB_8888, mutable). Returns false when there is nothing new.
+     */
+    synchronized boolean pollInto(Bitmap target) {
+        return pollInto(target, false);
+    }
+
+    /** With {@code force}, copies the current frame even if it was read before (new surface). */
+    synchronized boolean pollInto(Bitmap target, boolean force) {
+        if (data == null || target.getWidth() != width || target.getHeight() != height) return false;
         try (FileLock lock = file.getChannel().tryLock(0, Long.MAX_VALUE, true)) {
-            if (lock == null) return null;
+            if (lock == null) return false;
             long sequence = data.getLong(0);
-            if (sequence == last) return null;
-            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-            bitmap.setHasAlpha(false);
+            if (sequence == last && !force) return false;
             data.position(8);
-            bitmap.copyPixelsFromBuffer(data);
+            target.copyPixelsFromBuffer(data);
             last = sequence;
-            return bitmap;
-        } catch (IOException | UnsupportedOperationException failure) {
+            return true;
+        } catch (IOException | UnsupportedOperationException | IllegalStateException failure) {
             close();
-            return null;
+            return false;
         }
     }
 
-    @Override public void close() {
+    @Override public synchronized void close() {
         data = null;
         // Removing the mapping signals the producer to resume BMP delivery.
         try { Files.deleteIfExists(path); } catch (IOException ignored) {}
