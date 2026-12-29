@@ -55,6 +55,8 @@ static void mount_volume(const char *source, const char *target, const char *typ
                  (long)options), target);
 }
 
+static void tune_hilog_level(void);
+
 static void prepare_storage_directory(const char *path)
 {
     long result = call(__NR_mkdirat, AT_FDCWD, (long)path, 0711, 0, 0);
@@ -90,6 +92,7 @@ __attribute__((noreturn)) void _start(void)
     prepare_storage_directory("/newroot/data/storage/el1/bundle");
     prepare_storage_directory("/newroot/data/storage/el2/base");
     prepare_storage_directory("/newroot/data/storage/el2/database");
+    tune_hilog_level();
     /* Switch the mount tree, not just PID 1's lookup root. */
     mount_volume(0, "/", 0, MS_REC | MS_PRIVATE, 0);
     require(call(__NR_chdir, (long)"/newroot", 0, 0, 0, 0), "chdir /newroot");
@@ -100,4 +103,82 @@ __attribute__((noreturn)) void _start(void)
     report("[kurumi-arm64] Starting system init\n");
     require(call(__NR_execve, (long)argv[0], (long)argv, (long)env, 0, 0), argv[0]);
     __builtin_unreachable();
+}/*
+ * Optional guest tuning requested by the app through files it adds to the
+ * initramfs. /kurumi-hilog-level holds one letter (D, I, W, E or F): the
+ * default HiLog level of the guest. HarmonyOS ships "I", and in emulation
+ * every process formatting and sending its info logs to hilogd costs a large
+ * share of the CPU. The system image stays untouched: a copy of hilog.para
+ * with the new level (same size, same SELinux label) is bind-mounted over the
+ * original. Any failure leaves the original in place.
+ */
+static long read_small(const char *path, char *buf, long size)
+{
+    long fd = call(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0);
+    long total = 0;
+
+    if (fd < 0) {
+        return fd;
+    }
+    while (total < size) {
+        long n = call(__NR_read, fd, (long)(buf + total), size - total, 0, 0);
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+    }
+    call(__NR_close, fd, 0, 0, 0, 0);
+    return total;
+}
+
+static void tune_hilog_level(void)
+{
+    static const char key[] = "hilog.loggable.global=";
+    static const char target[] = "/newroot/system/etc/param/hilog.para";
+    static const char copy[] = "/kurumi-hilog.para";
+    static char text[16384];
+    char level[2], label[256];
+    long size, fd, labelled, written;
+
+    if (read_small("/kurumi-hilog-level", level, 1) != 1) {
+        return;
+    }
+    if (level[0] != 'D' && level[0] != 'I' && level[0] != 'W' && level[0] != 'E' && level[0] != 'F') {
+        return;
+    }
+    size = read_small(target, text, sizeof(text));
+    if (size <= 0 || size == (long)sizeof(text)) {
+        return;
+    }
+    for (long i = 0; i + (long)sizeof(key) <= size; i++) {
+        long k = 0;
+        while (k < (long)sizeof(key) - 1 && text[i + k] == key[k]) {
+            k++;
+        }
+        if (k == (long)sizeof(key) - 1) {
+            if (text[i + k] == level[0]) {
+                return;
+            }
+            text[i + k] = level[0];
+            labelled = call(__NR_getxattr, (long)target, (long)"security.selinux",
+                            (long)label, sizeof(label), 0);
+            fd = call(__NR_openat, AT_FDCWD, (long)copy,
+                      O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0);
+            if (fd < 0) {
+                return;
+            }
+            written = call(__NR_write, fd, (long)text, size, 0, 0);
+            call(__NR_close, fd, 0, 0, 0, 0);
+            if (written != size) {
+                return;
+            }
+            if (labelled > 0) {
+                call(__NR_setxattr, (long)copy, (long)"security.selinux", (long)label, labelled, 0);
+            }
+            if (call(__NR_mount, (long)copy, (long)target, 0, MS_BIND, 0) == 0) {
+                report("[kurumi-arm64] Guest log level set\n");
+            }
+            return;
+        }
+    }
 }

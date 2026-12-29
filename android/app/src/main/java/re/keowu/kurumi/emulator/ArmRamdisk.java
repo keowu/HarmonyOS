@@ -13,6 +13,10 @@ import java.util.zip.GZIPOutputStream;
 
 final class ArmRamdisk {
     static void prepare(Context context, Path source, Path destination) throws IOException {
+        prepare(context, source, destination, null);
+    }
+
+    static void prepare(Context context, Path source, Path destination, String logLevel) throws IOException {
         ByteArrayOutputStream init = new ByteArrayOutputStream();
         try (InputStream input = context.getAssets().open("arm64-init")) {
             byte[] buffer = new byte[4096];
@@ -24,6 +28,10 @@ final class ArmRamdisk {
             // Linux accepts consecutive compressed newc archives in one initramfs.
             try (GZIPOutputStream overlay = new GZIPOutputStream(output)) {
                 writeEntry(overlay, 1, "kurumi-init", 0100755, init.toByteArray());
+                if (logLevel != null && logLevel.matches("[DIWEF]")) {
+                    writeEntry(overlay, 2, "kurumi-hilog-level", 0100644,
+                        logLevel.getBytes(StandardCharsets.US_ASCII));
+                }
                 writeEntry(overlay, 0, "TRAILER!!!", 0, new byte[0]);
             }
         }

@@ -37,6 +37,7 @@ final class EngineTuning {
         DEFAULTS.put("KURUMI_PREVIEW_MS", "30");
         // Frames for the app at half the guest resolution (672x1386) instead of a third.
         DEFAULTS.put("KURUMI_PREVIEW_DIV", "2");
+        DEFAULTS.put("KURUMI_GUEST_LOG_LEVEL", "W");
     }
 
     private EngineTuning() {}

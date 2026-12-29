@@ -63,6 +63,9 @@ final class ArmGuest {
         Path monitor = session.resolve("input.sock");
         Path bmp = session.resolve("live.bmp");
         Path rgba = session.resolve("preview.rgba");
+        Path initrd = session.resolve("ramdisk.img");
+        ArmRamdisk.prepare(context, image.resolve("source_ramdisk"), initrd,
+            EngineTuning.setting(context, "KURUMI_GUEST_LOG_LEVEL"));
         Path log = instance.resolve("serial.log");
         ArrayList<String> command = new ArrayList<>(Arrays.asList(
             EngineSmoke.executable(context).getAbsolutePath(), "-nodefaults",
@@ -70,7 +73,7 @@ final class ArmGuest {
             "-cpu", "cortex-a57,cntfrq=7812500", "-smp", "4", "-m", Integer.toString(ram),
             "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
             "-dtb", tree.toString(), "-kernel", image.resolve("kernel").toString(),
-            "-initrd", instance.resolve("ramdisk.img").toString(), "-append", COMMAND_LINE,
+            "-initrd", initrd.toString(), "-append", COMMAND_LINE,
             "-qmp", "unix:" + monitor + ",server=on,wait=off", "-device", "teleport",
             "-audiodev", "none,id=silent", "-device", "intel-hda", "-device", "hda-output,audiodev=silent"));
         String[] disks = {"system", "vendor", "sys_prod", "userdata.qcow2"};
