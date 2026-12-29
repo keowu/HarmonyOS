@@ -24,7 +24,7 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     private Thread worker;
     private Thread downloadWorker;
-    private Thread guestWorker;
+    private Runnable guestListener;
     private Thread tapWorker;
     private Path guestInput;
 
@@ -124,54 +124,31 @@ public final class MainActivity extends Activity {
         download.setEnabled(!images.isEmpty());
         boot.setEnabled(!images.isEmpty());
         stop.setOnClickListener(view -> {
-            if (guestWorker != null) guestWorker.interrupt();
+            EngineHost.stop();
             stop.setEnabled(false);
         });
+        guestListener = () -> {
+            boolean running = EngineHost.running();
+            if (downloadWorker != null) return;
+            stop.setEnabled(running && !EngineHost.stopping());
+            boot.setEnabled(!running && !images.isEmpty());
+            download.setEnabled(!running && !images.isEmpty());
+            catalog.setEnabled(!running);
+            if (running) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            String message = EngineHost.status;
+            if (message != null) status.setText(message);
+            boolean first = guestInput == null;
+            guestInput = running ? EngineHost.monitor : null;
+            frame.setImageBitmap(EngineHost.frame);
+            if (first && guestInput != null) frame.post(() -> frame.requestRectangleOnScreen(
+                new android.graphics.Rect(0, 0, frame.getWidth(), frame.getHeight()), true));
+        };
         boot.setOnClickListener(view -> {
             int selected = catalog.getSelectedItemPosition();
-            if (guestWorker != null || downloadWorker != null || selected < 0 || selected >= images.size()) return;
+            if (downloadWorker != null || selected < 0 || selected >= images.size()) return;
             JSONObject image = images.get(selected);
-            boot.setEnabled(false);
-            download.setEnabled(false);
-            catalog.setEnabled(false);
-            stop.setEnabled(true);
-            frame.setImageDrawable(null);
-            status.setText("Starting HarmonyOS...");
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            guestWorker = new Thread(() -> {
-                String result;
-                try {
-                    result = ArmGuest.run(this, ImageDownload.destination(library, image),
-                        message -> runOnUiThread(() -> {
-                            if (!isDestroyed()) status.setText(message);
-                        }),
-                        (bitmap, monitor) -> runOnUiThread(() -> {
-                            if (isDestroyed()) return;
-                            boolean first = guestInput == null;
-                            guestInput = monitor;
-                            frame.setImageBitmap(bitmap);
-                            if (first) frame.post(() -> frame.requestRectangleOnScreen(
-                                new android.graphics.Rect(0, 0, frame.getWidth(), frame.getHeight()), true));
-                        }));
-                } catch (InterruptedException stopped) {
-                    result = "HarmonyOS stopped";
-                } catch (Exception failure) {
-                    result = "Boot failed: " + failure.getMessage();
-                }
-                String message = result;
-                runOnUiThread(() -> {
-                    guestWorker = null;
-                    guestInput = null;
-                    if (isDestroyed()) return;
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    status.setText(message);
-                    stop.setEnabled(false);
-                    catalog.setEnabled(true);
-                    boot.setEnabled(true);
-                    download.setEnabled(true);
-                });
-            }, "kurumi-arm-guest");
-            guestWorker.start();
+            EngineHost.start(getApplicationContext(), library, image);
         });
         cancel.setOnClickListener(view -> {
             if (downloadWorker != null) {
@@ -182,7 +159,7 @@ public final class MainActivity extends Activity {
         });
         download.setOnClickListener(view -> {
             int selected = catalog.getSelectedItemPosition();
-            if (downloadWorker != null || selected < 0 || selected >= images.size()) return;
+            if (EngineHost.running() || downloadWorker != null || selected < 0 || selected >= images.size()) return;
             JSONObject image = images.get(selected);
             catalog.setEnabled(false);
             boot.setEnabled(false);
@@ -273,10 +250,19 @@ public final class MainActivity extends Activity {
         });
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        EngineHost.attach(guestListener);
+    }
+
+    @Override protected void onStop() {
+        EngineHost.detach(guestListener);
+        super.onStop();
+    }
+
     @Override protected void onDestroy() {
         if (worker != null) worker.interrupt();
         if (downloadWorker != null) downloadWorker.interrupt();
-        if (guestWorker != null) guestWorker.interrupt();
         if (tapWorker != null) tapWorker.interrupt();
         super.onDestroy();
     }
