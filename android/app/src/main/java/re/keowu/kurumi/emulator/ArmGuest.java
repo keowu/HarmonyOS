@@ -90,6 +90,10 @@ final class ArmGuest {
         builder.environment().put("KURUMI_TELEPORT_POLL_OUTPUT", "1");
         builder.environment().put("KURUMI_TELEPORT_NATIVE_TOUCH", "1");
 
+        EngineTuning.apply(context, command, builder.environment());
+        Files.write(instance.resolve("engine-profile.log"),
+            EngineTuning.describe(command, builder.environment())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         Process process = builder.start();
         try (GuestFrameBuffer frames = new GuestFrameBuffer(rgba)) {
             process.getOutputStream().close();
