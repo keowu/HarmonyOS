@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  * Engine tuning applied to every QEMU launch.
  *
  * DEFAULTS holds the validated performance settings. Debuggable builds may
- * override them per boot through files/engine.env, one KEY=VALUE
+ * override them per boot through files/reference-boot/engine.env, one KEY=VALUE
  * per line, so A/B runs need no reinstall. An empty value removes a setting.
  */
 final class EngineTuning {
@@ -23,7 +23,11 @@ final class EngineTuning {
     private static final Pattern VALUE = Pattern.compile("[A-Za-z0-9_.,:=+-]{0,240}");
     private static final Pattern CPU = Pattern.compile("[a-z0-9-]{2,24}(,[a-z0-9-]{1,24}=[a-z0-9]{1,16})*");
 
-    private static final Map<String, String> DEFAULTS = new LinkedHashMap<>();
+    /**
+     * Validated defaults (perf/runs in android-optimized). Keys follow the
+     * override-file format; see OPTIMIZATION.md for each engine option.
+     */
+    static final Map<String, String> DEFAULTS = new LinkedHashMap<>();
     static {
         // idlewarp, pcinval, jmpelide, jmp2way and pcshare need the QEMU 7.2
         // engine (engine/out-7.2); the 7.1 engine ignores names it lacks.
@@ -37,7 +41,12 @@ final class EngineTuning {
         DEFAULTS.put("KURUMI_PREVIEW_MS", "30");
         // Frames for the app at half the guest resolution (672x1386) instead of a third.
         DEFAULTS.put("KURUMI_PREVIEW_DIV", "2");
+        // Guest HiLog level applied by kurumi-init (ArmRamdisk). HarmonyOS logs at "I";
+        // "W" doubled the frames per second while scrolling Settings.
         DEFAULTS.put("KURUMI_GUEST_LOG_LEVEL", "W");
+        // Guest services left out (ArmRamdisk.overlays). Without hiview Settings scrolled
+        // at 13.3 instead of 7.3 frames per second and apps opened 25-35% sooner.
+        DEFAULTS.put("KURUMI_GUEST_TRIM", "nohiview");
     }
 
     private EngineTuning() {}
@@ -130,7 +139,7 @@ final class EngineTuning {
     private static Map<String, String> readOverrides(Context context) throws IOException {
         Map<String, String> overrides = new LinkedHashMap<>();
         if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return overrides;
-        Path file = context.getFilesDir().toPath().resolve("engine.env");
+        Path file = context.getFilesDir().toPath().resolve("reference-boot/engine.env");
         if (!Files.isRegularFile(file) || Files.size(file) > 8192) return overrides;
         for (String raw : new String(Files.readAllBytes(file), StandardCharsets.UTF_8).split("\n")) {
             String line = raw.trim();

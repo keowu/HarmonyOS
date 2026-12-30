@@ -55,8 +55,6 @@ static void mount_volume(const char *source, const char *target, const char *typ
                  (long)options), target);
 }
 
-static void tune_hilog_level(void);
-
 static void prepare_storage_directory(const char *path)
 {
     long result = call(__NR_mkdirat, AT_FDCWD, (long)path, 0711, 0, 0);
@@ -72,38 +70,7 @@ static void prepare_storage_directory(const char *path)
                  AT_SYMLINK_NOFOLLOW), path);
 }
 
-__attribute__((noreturn)) void _start(void)
-{
-    char *argv[] = {"/system/bin/init", 0};
-    char *env[] = {"PATH=/system/bin:/bin:/vendor/bin", 0};
-
-    report("[kurumi-arm64] Mounting guest volumes with separate userdata\n");
-    mount_volume("devtmpfs", "/dev", "devtmpfs", 0, 0);
-    require(call(__NR_mkdirat, AT_FDCWD, (long)"/newroot", 0755, 0, 0), "mkdir /newroot");
-    mount_volume("/dev/vda", "/newroot", "ext4", MS_RDONLY, "noload");
-    mount_volume("/dev/vdb", "/newroot/vendor", "ext4", MS_RDONLY, "noload");
-    mount_volume("/dev/vdc", "/newroot/sys_prod", "ext4", MS_RDONLY, "noload");
-    mount_volume("/dev/vdd", "/newroot/data", "ext4",
-                 MS_NOSUID | MS_NODEV | MS_NOATIME,
-                 "user_xattr,acl,barrier=1,data=ordered,noauto_da_alloc");
-    prepare_storage_directory("/newroot/data/storage");
-    prepare_storage_directory("/newroot/data/storage/el1");
-    prepare_storage_directory("/newroot/data/storage/el2");
-    prepare_storage_directory("/newroot/data/storage/el1/bundle");
-    prepare_storage_directory("/newroot/data/storage/el2/base");
-    prepare_storage_directory("/newroot/data/storage/el2/database");
-    tune_hilog_level();
-    /* Switch the mount tree, not just PID 1's lookup root. */
-    mount_volume(0, "/", 0, MS_REC | MS_PRIVATE, 0);
-    require(call(__NR_chdir, (long)"/newroot", 0, 0, 0, 0), "chdir /newroot");
-    mount_volume(".", "/", 0, MS_MOVE, 0);
-    /* The original init sets up and labels /dev, /proc and /sys itself. */
-    require(call(__NR_chroot, (long)".", 0, 0, 0, 0), "chroot");
-    require(call(__NR_chdir, (long)"/", 0, 0, 0, 0), "chdir /");
-    report("[kurumi-arm64] Starting system init\n");
-    require(call(__NR_execve, (long)argv[0], (long)argv, (long)env, 0, 0), argv[0]);
-    __builtin_unreachable();
-}/*
+/*
  * Optional guest tuning requested by the app through files it adds to the
  * initramfs. /kurumi-hilog-level holds one letter (D, I, W, E or F): the
  * default HiLog level of the guest. HarmonyOS ships "I", and in emulation
@@ -181,4 +148,108 @@ static void tune_hilog_level(void)
             return;
         }
     }
+}
+
+/*
+ * Whole-file replacements requested by the app. Line i of
+ * /kurumi-overlay.list is an absolute guest path; /kurumi-ov<i> is put over
+ * it with a bind mount, after taking the SELinux label of the original. A
+ * path that is missing in the image, or anything malformed, is skipped.
+ */
+static void apply_overlays(void)
+{
+    static char list[4096];
+    long size = read_small("/kurumi-overlay.list", list, sizeof(list) - 1);
+    long start = 0;
+    int index = 0;
+
+    if (size <= 0 || size == (long)sizeof(list) - 1) {
+        return;
+    }
+    list[size] = '\n';
+    for (long end = 0; end <= size && index < 32; end++) {
+        static char source[16], target[272], label[256];
+        static const char prefix[] = "/newroot", name[] = "/kurumi-ov";
+        long length = end - start, labelled, bad = 0, n = 0;
+        const char *path = list + start;
+
+        if (list[end] != '\n') {
+            continue;
+        }
+        start = end + 1;
+        if (length <= 1 || length > 255 || path[0] != '/') {
+            index++;
+            continue;
+        }
+        for (long i = 0; i < (long)sizeof(prefix) - 1; i++) {
+            target[i] = prefix[i];
+        }
+        for (long i = 0; i < length; i++) {
+            if (path[i] == '\0' || (path[i] == '.' && path[i - 1] == '/')) {
+                bad = 1;
+            }
+            target[sizeof(prefix) - 1 + i] = path[i];
+        }
+        target[sizeof(prefix) - 1 + length] = '\0';
+        for (long i = 0; i < (long)sizeof(name) - 1; i++) {
+            source[n++] = name[i];
+        }
+        if (index >= 10) {
+            source[n++] = '0' + index / 10;
+        }
+        source[n++] = '0' + index % 10;
+        source[n] = '\0';
+        index++;
+        if (bad) {
+            continue;
+        }
+        labelled = call(__NR_getxattr, (long)target, (long)"security.selinux",
+                        (long)label, sizeof(label), 0);
+        if (labelled <= 0) {
+            continue;
+        }
+        if (call(__NR_setxattr, (long)source, (long)"security.selinux", (long)label,
+                 labelled, 0) != 0) {
+            continue;
+        }
+        if (call(__NR_mount, (long)source, (long)target, 0, MS_BIND, 0) == 0) {
+            report("[kurumi-arm64] Overlay ");
+            report(target + sizeof("/newroot") - 1);
+            report("\n");
+        }
+    }
+}
+
+__attribute__((noreturn)) void _start(void)
+{
+    char *argv[] = {"/system/bin/init", 0};
+    char *env[] = {"PATH=/system/bin:/bin:/vendor/bin", 0};
+
+    report("[kurumi-arm64] Mounting guest volumes with separate userdata\n");
+    mount_volume("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    require(call(__NR_mkdirat, AT_FDCWD, (long)"/newroot", 0755, 0, 0), "mkdir /newroot");
+    mount_volume("/dev/vda", "/newroot", "ext4", MS_RDONLY, "noload");
+    mount_volume("/dev/vdb", "/newroot/vendor", "ext4", MS_RDONLY, "noload");
+    mount_volume("/dev/vdc", "/newroot/sys_prod", "ext4", MS_RDONLY, "noload");
+    mount_volume("/dev/vdd", "/newroot/data", "ext4",
+                 MS_NOSUID | MS_NODEV | MS_NOATIME,
+                 "user_xattr,acl,barrier=1,data=ordered,noauto_da_alloc");
+    prepare_storage_directory("/newroot/data/storage");
+    prepare_storage_directory("/newroot/data/storage/el1");
+    prepare_storage_directory("/newroot/data/storage/el2");
+    prepare_storage_directory("/newroot/data/storage/el1/bundle");
+    prepare_storage_directory("/newroot/data/storage/el2/base");
+    prepare_storage_directory("/newroot/data/storage/el2/database");
+    tune_hilog_level();
+    apply_overlays();
+    /* Switch the mount tree, not just PID 1's lookup root. */
+    mount_volume(0, "/", 0, MS_REC | MS_PRIVATE, 0);
+    require(call(__NR_chdir, (long)"/newroot", 0, 0, 0, 0), "chdir /newroot");
+    mount_volume(".", "/", 0, MS_MOVE, 0);
+    /* The original init sets up and labels /dev, /proc and /sys itself. */
+    require(call(__NR_chroot, (long)".", 0, 0, 0, 0), "chroot");
+    require(call(__NR_chdir, (long)"/", 0, 0, 0, 0), "chdir /");
+    report("[kurumi-arm64] Starting system init\n");
+    require(call(__NR_execve, (long)argv[0], (long)argv, (long)env, 0, 0), argv[0]);
+    __builtin_unreachable();
 }
