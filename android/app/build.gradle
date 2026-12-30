@@ -1,7 +1,6 @@
 plugins {
     id 'com.android.application' version '8.7.3'
 }
-
 android {
     namespace 're.keowu.kurumi.emulator'
     compileSdk 35
@@ -11,54 +10,64 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1-dev'
-        ndk { abiFilters 'arm64-v8a' }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
     sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/catalog')
+    sourceSets.debug.assets.srcDir rootProject.file('private-assets')
+    androidResources.noCompress += ['qcow2']
     sourceSets.debug.assets.srcDir layout.buildDirectory.dir('generated/engine/assets')
     sourceSets.debug.jniLibs.srcDir layout.buildDirectory.dir('generated/engine/jniLibs')
     packaging.jniLibs.useLegacyPackaging = true
 }
-
-def bundleCatalog = tasks.register('bundleCatalog', Sync) {
+def bundleCatalog = tasks.register('bundleCatalog', Copy) {
     from rootProject.file('../downloads.json')
     into layout.buildDirectory.dir('generated/catalog')
 }
-tasks.named('preBuild').configure { dependsOn bundleCatalog }
+tasks.named('preBuild') { dependsOn bundleCatalog }
 
 def engineDirectory = providers.gradleProperty('kurumiEngineDir')
-def bundleEngine = tasks.register('bundleEngine', Sync) {
-    into layout.buildDirectory.dir('generated/engine')
-    def engine = engineDirectory.map { file(it) }
-    def artifacts = [
-        'qemu-system-aarch64': 'libkurumi-qemu.so',
-        'qemu-img': 'libkurumi-img.so',
-        'libc++_shared.so': 'libc++_shared.so'
-    ]
-    artifacts.each { name, library ->
-        from(engine.map { new File(it, name) }) {
-            into 'jniLibs/arm64-v8a'
-            rename { library }
+def generatedEngine = layout.buildDirectory.dir('generated/engine')
+def bundleEngine
+if (engineDirectory.isPresent()) {
+    def engine = file(engineDirectory.get())
+    ['qemu-system-aarch64', 'qemu-img', 'libc++_shared.so', 'smoke-guest.bin', 'arm64-init', 'egl-probe'].each { name ->
+        if (!new File(engine, name).isFile()) {
+            throw new GradleException("Missing engine artifact: " + name)
         }
     }
-    from(engine.map { new File(it, 'smoke-guest.bin') }) { into 'assets' }
-    from(engine.map { new File(it, 'arm64-init') }) { into 'assets' }
-    doFirst {
-        if (!engineDirectory.isPresent()) {
-            throw new GradleException('Set -PkurumiEngineDir to the native build directory')
-        }
-        (artifacts.keySet() + ['smoke-guest.bin', 'arm64-init']).each { name ->
-            if (!new File(engine.get(), name).isFile()) {
-                throw new GradleException("Missing engine artifact: " + name)
+    bundleEngine = tasks.register('bundleEngine', Sync) {
+        doFirst {
+            if (!rootProject.file('private-assets/boot-v2/data-layer-3.qcow2').isFile()) {
+                throw new GradleException('Missing private boot template. Run android/prepare-reference.sh first.')
             }
         }
+        into generatedEngine
+        from(new File(engine, 'qemu-system-aarch64')) {
+            into 'jniLibs/arm64-v8a'
+            rename { 'libkurumi-qemu.so' }
+        }
+        from(new File(engine, 'qemu-img')) {
+            into 'jniLibs/arm64-v8a'
+            rename { 'libkurumi-img.so' }
+        }
+        from(new File(engine, 'libc++_shared.so')) { into 'jniLibs/arm64-v8a' }
+        from(new File(engine, 'egl-probe')) {
+            into 'jniLibs/arm64-v8a'
+            rename { 'libkurumi-egl-probe.so' }
+        }
+        from(new File(engine, 'smoke-guest.bin')) { into 'assets' }
+        from(new File(engine, 'arm64-init')) { into 'assets' }
+    }
+} else {
+    bundleEngine = tasks.register('bundleEngine') {
+        doLast { throw new GradleException('Set -PkurumiEngineDir to the native build directory') }
     }
 }
-
 tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn bundleEngine }
+
 androidComponents {
     beforeVariants(selector().withBuildType('release')) { it.enable = false }
 }
