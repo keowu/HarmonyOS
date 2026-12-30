@@ -30,6 +30,10 @@ Review the [Linux](install.sh) or [Windows](install.ps1) installer before runnin
 
 The [Android ARM64 app](android/) is under active development. HarmonyOS NEXT boots and reaches the launcher in testing, but the Android preview is not yet fully stable.
 
+**Requirements:** Android 11 (API 30) or later on a 64-bit ARM device (arm64-v8a). **No root access is required.**
+
+**Recommended hardware:** MediaTek Dimensity 7300, Qualcomm Snapdragon 7s Gen 2, or a processor with comparable or better CPU performance. Allow 8 GB of RAM (at least 3 GB available at startup) and 12 GB of free storage.
+
 ## Screenshots
 
 <details>
