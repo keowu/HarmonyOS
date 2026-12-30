@@ -54,6 +54,12 @@ final class ArmUserdata {
         }
     }
 
+    static void bindImage(Context context, Path image, Path disk, Path scratch) throws Exception {
+        tool(context, scratch, "rebase", "-u", "-f", "qcow2", "-F", "raw",
+            "-b", image.toString(), disk.toString());
+        validate(context, image, disk, scratch);
+    }
+
     private static String tool(Context context, Path scratch, String... arguments) throws Exception {
         File executable = new File(context.getApplicationInfo().nativeLibraryDir, "libkurumi-img.so");
         ArrayList<String> command = new ArrayList<>();
