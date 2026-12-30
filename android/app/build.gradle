@@ -22,6 +22,18 @@ android {
     sourceSets.debug.jniLibs.srcDir layout.buildDirectory.dir('generated/engine/jniLibs')
     packaging.jniLibs.useLegacyPackaging = true
 }
+def wallpaperAssets = layout.buildDirectory.dir('generated/wallpaper-assets')
+def prepareWallpapers = tasks.register('prepareWallpapers', Exec) {
+    workingDir rootProject.file('..')
+    inputs.files('../prepare_wallpapers.py', '../../harmony/wallpaper.py',
+        '../../assets/wpp/wallpaperdefault.jpeg', '../../assets/wpp/wallpaperlockdefault.jpeg')
+    outputs.dir wallpaperAssets
+    commandLine providers.gradleProperty('kurumiPython').getOrElse('python3'),
+        '-m', 'android.prepare_wallpapers', wallpaperAssets.get().asFile.absolutePath
+}
+android.sourceSets.debug.assets.srcDir wallpaperAssets
+tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn prepareWallpapers }
+
 def bundleCatalog = tasks.register('bundleCatalog', Copy) {
     from rootProject.file('../downloads.json')
     into layout.buildDirectory.dir('generated/catalog')
