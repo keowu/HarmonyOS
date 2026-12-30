@@ -54,3 +54,5 @@ ninja -j "${KURUMI_BUILD_JOBS:-4}" qemu-system-aarch64 qemu-img
 cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" .
 "$cc" -O2 -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static -fno-pie \
     -Wl,-e,_start "$android_root/arm64-init.c" -o arm64-init
+"$cc" -O2 -fPIE -pie -Wl,-z,max-page-size=16384 \
+    "$android_root/egl-probe.c" -lEGL -lGLESv3 -o egl-probe
