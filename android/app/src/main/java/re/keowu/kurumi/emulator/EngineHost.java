@@ -1,97 +1,121 @@
 package re.keowu.kurumi.emulator;
 
-import android.content.Context;
 import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.Looper;
+
 import java.nio.file.Path;
-import java.util.concurrent.atomic.AtomicBoolean;
-import org.json.JSONObject;
 
+/**
+ * Process-wide state of the running guest.
+ *
+ * The engine thread used to belong to MainActivity, so closing or recreating
+ * the Activity killed QEMU and the next visit paid the whole boot again. The
+ * engine now lives as long as the app process (kept alive by EngineService);
+ * any Activity instance attaches to it as a viewer.
+ */
 final class EngineHost {
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final AtomicBoolean pending = new AtomicBoolean();
-    private static Thread worker;
-    private static Runnable listener;
-    private static boolean stopping;
-    static volatile String status;
-    private static volatile Bitmap frame;
-    private static volatile GuestFrameBuffer frames;
-    private static volatile Path monitor;
+    interface Listener {
+        /** Called on the main thread when the engine starts, publishes a frame source or stops. */
+        void onEngineChanged();
+    }
 
-    static Bitmap still() { return frame; }
-    static GuestFrameBuffer frames() { return frames; }
-    static Path touchSocket() { return monitor; }
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Thread worker;
+    private static volatile GuestFrameBuffer frames;
+    private static volatile Bitmap still;
+    private static volatile Path touchSocket;
+    private static volatile String outcome;
+    private static volatile String status;
+    private static volatile Listener listener;
 
     private EngineHost() {}
 
-    static boolean running() { return worker != null; }
-    static boolean stopping() { return stopping; }
+    static boolean running() {
+        Thread thread = worker;
+        return thread != null && thread.isAlive();
+    }
 
-    static void start(Context app, Path library, JSONObject image) {
-        if (running()) return;
-        frame = null;
+    static synchronized boolean start(Thread thread) {
+        if (running()) return false;
+        outcome = null;
+        status = null;
         frames = null;
-        monitor = null;
-        status = "Starting HarmonyOS...";
-        stopping = false;
-        worker = new Thread(() -> {
-            String result = "HarmonyOS stopped";
-            try {
-                result = ArmGuest.run(app, ImageDownload.destination(library, image),
-                    message -> {
-                        status = message;
-                        changed();
-                    }, (bitmap, socket) -> {
-                        frame = bitmap;
-                        monitor = socket;
-                        changed();
-                    }, buffer -> frames = buffer);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (Exception failure) {
-                result = "Boot failed: " + failure.getMessage();
-            } finally {
-                String outcome = result;
-                MAIN.post(() -> {
-                    worker = null;
-                    frames = null;
-                    frame = null;
-                    monitor = null;
-                    status = stopping ? "HarmonyOS stopped" : outcome;
-                    stopping = false;
-                    EngineService.stop(app);
-                    changed();
-                });
-            }
-        }, "kurumi-arm-guest");
-        EngineService.start(app);
-        worker.start();
-        changed();
+        still = null;
+        touchSocket = null;
+        worker = thread;
+        thread.start();
+        notifyListener();
+        return true;
     }
 
     static void stop() {
-        if (worker == null || stopping) return;
-        stopping = true;
-        status = "Stopping HarmonyOS...";
-        worker.interrupt();
-        changed();
+        Thread thread = worker;
+        if (thread != null) thread.interrupt();
     }
 
-    static void attach(Runnable viewer) {
-        listener = viewer;
-        if (viewer != null) viewer.run();
+    /** The engine thread reports its end here. */
+    static void finished(String message) {
+        outcome = message;
+        frames = null;
+        touchSocket = null;
+        worker = null;
+        notifyListener();
     }
 
-    static void detach(Runnable viewer) {
-        if (listener == viewer) listener = null;
+    static String outcome() {
+        return outcome;
     }
 
-    private static void changed() {
-        if (!pending.compareAndSet(false, true)) return;
+    /** Progress text from the engine thread, shown by whichever Activity is attached. */
+    static void setStatus(String message) {
+        status = message;
+        notifyListener();
+    }
+
+    static String status() {
+        return status;
+    }
+
+    /** Shared RGBA frames are ready; the viewer reads them directly from now on. */
+    static void publishFrames(GuestFrameBuffer buffer, Path touch) {
+        frames = buffer;
+        touchSocket = touch;
+        notifyListener();
+    }
+
+    /** A decoded BMP frame shown until the shared buffer starts. */
+    static void publishStill(Bitmap bitmap, Path touch) {
+        still = bitmap;
+        if (touchSocket == null) touchSocket = touch;
+        notifyListener();
+    }
+
+    static void withdrawFrames() {
+        frames = null;
+    }
+
+    static GuestFrameBuffer frames() {
+        return frames;
+    }
+
+    static Bitmap still() {
+        return still;
+    }
+
+    static Path touchSocket() {
+        return touchSocket;
+    }
+
+    static void setListener(Listener value) {
+        listener = value;
+        if (value != null) notifyListener();
+    }
+
+    private static void notifyListener() {
         MAIN.post(() -> {
-            pending.set(false);
-            if (listener != null) listener.run();
+            Listener current = listener;
+            if (current != null) current.onEngineChanged();
         });
     }
 }
