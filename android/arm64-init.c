@@ -220,6 +220,39 @@ static void apply_overlays(void)
     }
 }
 
+/* Replace a default only after the complete JPEG and its original label are in place. */
+static void install_wallpaper(const char *source, const char *target)
+{
+    static const char tmp[] = "/newroot/system/etc/.kurumi-wallpaper.tmp";
+    static unsigned char buf[65536];
+    char label[256];
+    long len = call(__NR_getxattr, (long)target, (long)"security.selinux",
+                    (long)label, sizeof(label), 0);
+    if (len <= 0) return;
+    long in = call(__NR_openat, AT_FDCWD, (long)source, O_RDONLY | O_NOFOLLOW, 0, 0);
+    if (in < 0) return;
+    long out = call(__NR_openat, AT_FDCWD, (long)tmp, O_CREAT | O_EXCL | O_WRONLY, 0644, 0);
+    if (out >= 0) {
+        long total = 0, n;
+        while ((n = call(__NR_read, in, (long)buf, sizeof(buf), 0, 0)) > 0) {
+            if (call(__NR_write, out, (long)buf, n, 0, 0) != n) break;
+            total += n;
+        }
+        long closed = call(__NR_close, out, 0, 0, 0, 0);
+        if (n == 0 && total > 0 && closed == 0 &&
+            call(__NR_setxattr, (long)tmp, (long)"security.selinux", (long)label, len, 0) == 0 &&
+            call(__NR_renameat, AT_FDCWD, (long)tmp, AT_FDCWD, (long)target, 0) == 0) {
+            report("[kurumi-arm64] Installed ");
+            report(target);
+            report("\n");
+        } else {
+            call(__NR_unlinkat, AT_FDCWD, (long)tmp, 0, 0, 0);
+            report("[kurumi-arm64] Keeping original wallpaper\n");
+        }
+    }
+    call(__NR_close, in, 0, 0, 0, 0);
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     char *argv[] = {"/system/bin/init", 0};
@@ -228,7 +261,14 @@ __attribute__((noreturn)) void _start(void)
     report("[kurumi-arm64] Mounting guest volumes with separate userdata\n");
     mount_volume("devtmpfs", "/dev", "devtmpfs", 0, 0);
     require(call(__NR_mkdirat, AT_FDCWD, (long)"/newroot", 0755, 0, 0), "mkdir /newroot");
-    mount_volume("/dev/vda", "/newroot", "ext4", MS_RDONLY, "noload");
+    if (call(__NR_faccessat, AT_FDCWD, (long)"/kurumi-home.jpeg", 0, 0, 0) == 0 &&
+        call(__NR_mount, (long)"/dev/vda", (long)"/newroot", (long)"ext4", 0, 0) == 0) {
+        install_wallpaper("/kurumi-home.jpeg", "/newroot/system/etc/wallpaperdefault.jpeg");
+        install_wallpaper("/kurumi-lock.jpeg", "/newroot/system/etc/wallpaperlockdefault.jpeg");
+        mount_volume(0, "/newroot", 0, MS_REMOUNT | MS_RDONLY, 0);
+    } else {
+        mount_volume("/dev/vda", "/newroot", "ext4", MS_RDONLY, "noload");
+    }
     mount_volume("/dev/vdb", "/newroot/vendor", "ext4", MS_RDONLY, "noload");
     mount_volume("/dev/vdc", "/newroot/sys_prod", "ext4", MS_RDONLY, "noload");
     mount_volume("/dev/vdd", "/newroot/data", "ext4",

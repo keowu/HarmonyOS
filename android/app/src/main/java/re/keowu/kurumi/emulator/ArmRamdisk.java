@@ -51,6 +51,10 @@ final class ArmRamdisk {
                 writeEntry(overlay, 2, "kurumi-hilog-level", 0100644,
                     hilogLevel.getBytes(StandardCharsets.US_ASCII));
             }
+            writeEntry(overlay, 4, "kurumi-home.jpeg", 0100644,
+                asset(context, "wallpapers/wallpaperdefault.jpeg"));
+            writeEntry(overlay, 5, "kurumi-lock.jpeg", 0100644,
+                asset(context, "wallpapers/wallpaperlockdefault.jpeg"));
             Map<String, byte[]> files = overlays(context, trims);
             if (!files.isEmpty()) {
                 // kurumi-init puts /kurumi-ov<i> over line i of the list.
@@ -69,7 +73,7 @@ final class ArmRamdisk {
     }
 
     /**
-     * Guest files replaced for a comma-separated list of trim names
+     * Optional guest service replacements
      * (KURUMI_GUEST_TRIM). Unknown names are ignored. Files under
      * assets/guest-overlays are edited copies from the reference image
      * (harmonyos-5.0.5-17-arm64), the only image restartReference boots.

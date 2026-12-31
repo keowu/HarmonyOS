@@ -445,8 +445,11 @@ final class ArmBootProbe {
         Path[] disks = {system, vendor, image.resolve("sys_prod")};
         for (int i = 0; i < disks.length; i++) {
             String format = disks[i].getFileName().toString().endsWith(".qcow2") ? "qcow2" : "raw";
+            // Only the disposable copy of the template can receive guest wallpapers.
+            boolean sessionSystem = i == 0 && staged && mode == UserdataMode.REFERENCE
+                && !diagnostics && system.equals(session.resolve("system.qcow2"));
             command.addAll(Arrays.asList("-drive", "if=none,id=disk" + i + ",format=" + format
-                + ",readonly=on,file=" + disks[i], "-device", "virtio-blk-pci,drive=disk" + i));
+                + (sessionSystem ? ",file=" : ",readonly=on,file=") + disks[i], "-device", "virtio-blk-pci,drive=disk" + i));
         }
         command.addAll(Arrays.asList("-drive", "if=none,id=disk3,format=qcow2,file=" + userdata,
             "-device", "virtio-blk-pci,drive=disk3"));
