@@ -32,6 +32,7 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
     private Thread worker;
     private Button startGuest;
     private GuestScreen guestScreen;
+    private BootOverlay overlay;
     private ScrollView controls;
     private Runnable engineUi = () -> {};
     private android.content.BroadcastReceiver debugInput;
@@ -220,6 +221,9 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
             cleanBoot.setEnabled(!running);
             stop.setEnabled(running);
         };
+        String staged = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            ? getIntent().getStringExtra("labReferenceSession") : null;
+        Path external = activeLabSession();
         java.util.function.Consumer<java.util.concurrent.Callable<String>> start = operation -> {
             if (EngineHost.running()) return;
             result.setText("Starting QEMU...");
@@ -236,7 +240,7 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
                 EngineHost.finished(message);
             }, "kurumi-engine");
             EngineService.start(app);
-            EngineHost.start(engine);
+            EngineHost.start(engine, keepLiveScreen && staged == null && external == null);
         };
         stop.setOnClickListener(view -> {
             EngineHost.stop();
@@ -274,9 +278,6 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
                     mode, report));
             }
         });
-        String staged = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
-            ? getIntent().getStringExtra("labReferenceSession") : null;
-        Path external = activeLabSession();
         if (staged != null) {
             keepLiveScreen = true;
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -353,11 +354,28 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
         if (isDestroyed() || guestScreen == null) return;
         engineUi.run();
         boolean show = EngineHost.running() && (EngineHost.frames() != null || EngineHost.still() != null);
-        if (show != (guestScreen.getVisibility() == android.view.View.VISIBLE)) {
+        boolean wasVisible = guestScreen.getVisibility() == android.view.View.VISIBLE;
+        boolean wasFullscreen = wasVisible || overlay != null;
+        ViewGroup root = (ViewGroup) guestScreen.getParent();
+        if (!show && EngineHost.booting()) {
+            if (overlay == null) {
+                overlay = new BootOverlay(this);
+                root.addView(overlay, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            }
+            overlay.update();
+        } else if (overlay != null) {
+            root.removeView(overlay);
+            overlay = null;
+        }
+        if (show != wasVisible) {
             guestScreen.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+            if (show) guestScreen.requestFocus();
+        }
+        boolean fullscreen = show || overlay != null;
+        if (wasFullscreen != fullscreen) {
             android.view.WindowInsetsController insets = getWindow().getInsetsController();
             if (insets != null) {
-                if (show) {
+                if (fullscreen) {
                     insets.hide(android.view.WindowInsets.Type.systemBars());
                     insets.setSystemBarsBehavior(
                         android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
@@ -365,7 +383,6 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
                     insets.show(android.view.WindowInsets.Type.systemBars());
                 }
             }
-            if (show) guestScreen.requestFocus();
         }
         if (!EngineHost.running() && keepLiveScreen) {
             keepLiveScreen = false;
@@ -375,6 +392,11 @@ public final class MainActivity extends Activity implements EngineHost.Listener 
     }
 
     @Override public void onBackPressed() {
+        if (overlay != null) {
+            EngineHost.hideBoot();
+            onEngineChanged();
+            return;
+        }
         if (guestScreen != null && guestScreen.getVisibility() == android.view.View.VISIBLE) {
             // Leave HarmonyOS running in the background; reopening the app returns to it.
             moveTaskToBack(true);

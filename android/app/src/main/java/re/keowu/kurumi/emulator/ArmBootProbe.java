@@ -511,6 +511,7 @@ final class ArmBootProbe {
             process.getOutputStream().close();
             outcome = "Boot timed out after " + deadline + " seconds without a frame";
             long start = SystemClock.elapsedRealtime();
+            long nextConsole = start;
             long nextCheck = start;
             long firstFrameTime = 0;
             FileTime displayed = null;
@@ -530,6 +531,15 @@ final class ArmBootProbe {
                     break;
                 }
                 long now = SystemClock.elapsedRealtime();
+                if (displayed == null && now >= nextConsole && EngineHost.booting()) {
+                    nextConsole = now + 1000;
+                    try {
+                        String output = tail(log, 4096).trim();
+                        EngineHost.setBootLog(output + "\nBooting HarmonyOS  " + (now - start) / 1000 + " s");
+                    } catch (IOException ignored) {
+                        // A missed console refresh must not interrupt the guest.
+                    }
+                }
                 if (now >= nextCheck) {
                     nextCheck = now + 5000;
                     if (Files.size(log) >= (staged ? 16 : 2) * 1024 * 1024) {

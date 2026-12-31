@@ -27,6 +27,8 @@ final class EngineHost {
     private static volatile Path touchSocket;
     private static volatile String outcome;
     private static volatile String status;
+    private static volatile boolean booting;
+    private static volatile String bootLog;
     private static volatile Listener listener;
 
     private EngineHost() {}
@@ -36,8 +38,10 @@ final class EngineHost {
         return thread != null && thread.isAlive();
     }
 
-    static synchronized boolean start(Thread thread) {
+    static synchronized boolean start(Thread thread, boolean live) {
         if (running()) return false;
+        bootLog = null;
+        booting = live;
         outcome = null;
         status = null;
         frames = null;
@@ -49,13 +53,34 @@ final class EngineHost {
         return true;
     }
 
+    static boolean booting() {
+        return booting && running();
+    }
+
+    static String bootLog() {
+        return bootLog;
+    }
+
+    static void setBootLog(String output) {
+        bootLog = output;
+        notifyListener();
+    }
+
+    static void hideBoot() {
+        booting = false;
+        bootLog = null;
+    }
+
     static void stop() {
+        hideBoot();
+        notifyListener();
         Thread thread = worker;
         if (thread != null) thread.interrupt();
     }
 
     /** The engine thread reports its end here. */
     static void finished(String message) {
+        hideBoot();
         outcome = message;
         frames = null;
         touchSocket = null;
@@ -79,6 +104,7 @@ final class EngineHost {
 
     /** Shared RGBA frames are ready; the viewer reads them directly from now on. */
     static void publishFrames(GuestFrameBuffer buffer, Path touch) {
+        hideBoot();
         frames = buffer;
         touchSocket = touch;
         notifyListener();
@@ -86,6 +112,7 @@ final class EngineHost {
 
     /** A decoded BMP frame shown until the shared buffer starts. */
     static void publishStill(Bitmap bitmap, Path touch) {
+        hideBoot();
         still = bitmap;
         if (touchSocket == null) touchSocket = touch;
         notifyListener();
