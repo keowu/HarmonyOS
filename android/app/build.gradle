@@ -36,6 +36,7 @@ tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn prepareW
 
 def bundleCatalog = tasks.register('bundleCatalog', Copy) {
     from rootProject.file('../downloads.json')
+    from(rootProject.file('../assets/boot/splash.bmp')) { into 'boot' }
     into layout.buildDirectory.dir('generated/catalog')
 }
 tasks.named('preBuild') { dependsOn bundleCatalog }
