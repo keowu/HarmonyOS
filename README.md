@@ -28,7 +28,7 @@ Review the [Linux](install.sh) or [Windows](install.ps1) installer before runnin
 
 ### Android
 
-The [Android ARM64 app](android/) now prepares and boots HarmonyOS NEXT automatically after you download the system image. You can unlock the screen, navigate the launcher, and open apps using touch gestures. Recent optimizations have shortened boot times and made scrolling smoother. The Android version is still experimental, and performance varies by device.
+The [Android ARM64 app](android/) now prepares and boots HarmonyOS NEXT automatically after you download the system image. You can unlock the screen, navigate the launcher, and open apps using touch gestures. Recent optimizations have shortened boot times and made scrolling smoother. The Android version is still experimental, but it has been stable in our tests on hardware that meets the recommendations below.
 
 **Requirements:** Android 11 (API 30) or later on a 64-bit ARM device (arm64-v8a). **No root access is required.**
 
