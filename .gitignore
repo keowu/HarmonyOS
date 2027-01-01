@@ -23,6 +23,7 @@ phone_all_x86/
 # HarmonyOS packages and disk images
 *.hap
 !assets/browser/KurumiBrowser.hap
+!android/app/src/main/assets/browser/KurumiBrowser.hap
 *.img
 *.qcow2
 *.raw
