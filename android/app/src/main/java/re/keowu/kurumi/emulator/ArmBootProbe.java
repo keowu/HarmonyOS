@@ -149,7 +149,7 @@ final class ArmBootProbe {
                 Files.deleteIfExists(entry);
             }
             for (String name : new String[]{"serial.log", "serial-prev.log", "app-health.log",
-                    "engine-tuning.txt", "arm64-boot-result.txt"}) {
+                    "engine-tuning.txt", "arm64-boot-result.txt", "browser-install.log"}) {
                 Path source = session.resolve(name);
                 Path target = keep.resolve(name);
                 Files.deleteIfExists(target);
@@ -445,7 +445,7 @@ final class ArmBootProbe {
         Path[] disks = {system, vendor, image.resolve("sys_prod")};
         for (int i = 0; i < disks.length; i++) {
             String format = disks[i].getFileName().toString().endsWith(".qcow2") ? "qcow2" : "raw";
-            // Only the disposable copy of the template can receive guest wallpapers.
+            // Only the disposable copy of the template can receive the wallpapers and browser assets.
             boolean sessionSystem = i == 0 && staged && mode == UserdataMode.REFERENCE
                 && !diagnostics && system.equals(session.resolve("system.qcow2"));
             command.addAll(Arrays.asList("-drive", "if=none,id=disk" + i + ",format=" + format
@@ -457,7 +457,7 @@ final class ArmBootProbe {
         if (live) {
             command.addAll(Arrays.asList("-qmp", "unix:" + monitor + ",server=on,wait=off",
                 "-qmp", "unix:" + touchMonitor + ",server=on,wait=off",
-                "-netdev", "user,id=lab,restrict=on" + (staged && mode == UserdataMode.REFERENCE ? ",hostfwd=tcp:127.0.0.1:18767-10.0.2.15:8710" : ""),
+                "-netdev", "user,id=lab,restrict=on" + (staged && mode == UserdataMode.REFERENCE ? ",hostfwd=tcp:127.0.0.1:" + BrowserInstaller.PORT + "-10.0.2.15:8710" : ""),
                 "-device", "virtio-net-pci,netdev=lab,romfile="));
         }
         if (staged && diagnostics) {
@@ -591,6 +591,9 @@ final class ArmBootProbe {
                     }
                     if (launcherTime == 0 && fresh.contains("bootfail stop timer launcher.ready")) {
                         launcherTime = now;
+                        if (live && staged && !diagnostics && mode == UserdataMode.REFERENCE) {
+                            BrowserInstaller.start(process, session);
+                        }
                     }
                     // SceneBoard keeps initialising after launcher.ready; give it 30 s.
                     if (!timescaleArmed && launcherTime != 0 && now - launcherTime >= 30_000) {
