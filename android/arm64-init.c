@@ -1,6 +1,7 @@
 #include <asm/unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/loop.h>
 #include <sys/mount.h>
 
 static long call(long number, long a, long b, long c, long d, long e)
@@ -220,17 +221,18 @@ static void apply_overlays(void)
     }
 }
 
-/* Replace a default only after the complete JPEG and its original label are in place. */
-static void install_wallpaper(const char *source, const char *target)
+/* Only publish complete files with the label of an existing file of the same kind. */
+static int stage_file(const char *source, const char *target, const char *reference)
 {
-    static const char tmp[] = "/newroot/system/etc/.kurumi-wallpaper.tmp";
+    static const char tmp[] = "/newroot/system/etc/.kurumi-stage.tmp";
+    int installed = 0;
     static unsigned char buf[65536];
     char label[256];
-    long len = call(__NR_getxattr, (long)target, (long)"security.selinux",
+    long len = call(__NR_getxattr, (long)reference, (long)"security.selinux",
                     (long)label, sizeof(label), 0);
-    if (len <= 0) return;
+    if (len <= 0) return 0;
     long in = call(__NR_openat, AT_FDCWD, (long)source, O_RDONLY | O_NOFOLLOW, 0, 0);
-    if (in < 0) return;
+    if (in < 0) return 0;
     long out = call(__NR_openat, AT_FDCWD, (long)tmp, O_CREAT | O_EXCL | O_WRONLY, 0644, 0);
     if (out >= 0) {
         long total = 0, n;
@@ -242,15 +244,55 @@ static void install_wallpaper(const char *source, const char *target)
         if (n == 0 && total > 0 && closed == 0 &&
             call(__NR_setxattr, (long)tmp, (long)"security.selinux", (long)label, len, 0) == 0 &&
             call(__NR_renameat, AT_FDCWD, (long)tmp, AT_FDCWD, (long)target, 0) == 0) {
+            installed = 1;
             report("[kurumi-arm64] Installed ");
             report(target);
             report("\n");
         } else {
             call(__NR_unlinkat, AT_FDCWD, (long)tmp, 0, 0, 0);
-            report("[kurumi-arm64] Keeping original wallpaper\n");
+            report("[kurumi-arm64] Skipping incomplete guest file\n");
         }
     }
     call(__NR_close, in, 0, 0, 0, 0);
+    return installed;
+}
+
+/* The loop backing file becomes inaccessible after switching roots. Copy
+ * the HAP to the disposable system disk while the module is still readable. */
+static void stage_arkweb(void)
+{
+    static const char module[] = "/newroot/system/module_update/ArkWebCore/module.img";
+    static const char target[] = "/kurumi-arkweb";
+    static const char device[] = "/dev/loop0";
+    long image = call(__NR_openat, AT_FDCWD, (long)module, O_RDONLY | O_NOFOLLOW, 0, 0);
+    if (image < 0) return;
+    long loop = call(__NR_openat, AT_FDCWD, (long)device, O_RDONLY, 0, 0);
+    if (loop >= 0) {
+        if (call(__NR_mkdirat, AT_FDCWD, (long)target, 0755, 0, 0) == 0 &&
+            call(__NR_ioctl, loop, LOOP_SET_FD, image, 0, 0) == 0) {
+            if (call(__NR_mount, (long)device, (long)target, (long)"ext4",
+                     MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, (long)"noload") < 0) {
+                report("[kurumi-arm64] ArkWeb module mount unavailable\n");
+            } else {
+                stage_file("/kurumi-arkweb/app/com.huawei.hmos.arkwebcore/ArkWebCore.hap",
+                           "/newroot/system/etc/ArkWebCore.hap",
+                           "/newroot/system/etc/wallpaperdefault.jpeg");
+                call(__NR_umount2, (long)target, 0, 0, 0, 0);
+            }
+            call(__NR_ioctl, loop, LOOP_CLR_FD, 0, 0, 0);
+        }
+        call(__NR_close, loop, 0, 0, 0, 0);
+    }
+    call(__NR_close, image, 0, 0, 0, 0);
+}
+
+static void stage_browser(void)
+{
+    static const char label[] = "/newroot/system/etc/wallpaperdefault.jpeg";
+    if (stage_file("/KurumiBrowser.hap", "/newroot/system/etc/KurumiBrowser.hap", label) &&
+        stage_file("/kurumi-browser.sh", "/newroot/system/etc/kurumi-browser.sh", label)) {
+        stage_arkweb();
+    }
 }
 
 __attribute__((noreturn)) void _start(void)
@@ -263,8 +305,11 @@ __attribute__((noreturn)) void _start(void)
     require(call(__NR_mkdirat, AT_FDCWD, (long)"/newroot", 0755, 0, 0), "mkdir /newroot");
     if (call(__NR_faccessat, AT_FDCWD, (long)"/kurumi-home.jpeg", 0, 0, 0) == 0 &&
         call(__NR_mount, (long)"/dev/vda", (long)"/newroot", (long)"ext4", 0, 0) == 0) {
-        install_wallpaper("/kurumi-home.jpeg", "/newroot/system/etc/wallpaperdefault.jpeg");
-        install_wallpaper("/kurumi-lock.jpeg", "/newroot/system/etc/wallpaperlockdefault.jpeg");
+        static const char home[] = "/newroot/system/etc/wallpaperdefault.jpeg";
+        static const char lock[] = "/newroot/system/etc/wallpaperlockdefault.jpeg";
+        stage_file("/kurumi-home.jpeg", home, home);
+        stage_file("/kurumi-lock.jpeg", lock, lock);
+        stage_browser();
         mount_volume(0, "/newroot", 0, MS_REMOUNT | MS_RDONLY, 0);
     } else {
         mount_volume("/dev/vda", "/newroot", "ext4", MS_RDONLY, "noload");

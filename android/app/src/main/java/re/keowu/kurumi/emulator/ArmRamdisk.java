@@ -55,6 +55,8 @@ final class ArmRamdisk {
                 asset(context, "wallpapers/wallpaperdefault.jpeg"));
             writeEntry(overlay, 5, "kurumi-lock.jpeg", 0100644,
                 asset(context, "wallpapers/wallpaperlockdefault.jpeg"));
+            writeEntry(overlay, 6, "KurumiBrowser.hap", 0100644, asset(context, "browser/KurumiBrowser.hap"));
+            writeEntry(overlay, 7, "kurumi-browser.sh", 0100644, asset(context, "browser/kurumi-browser.sh"));
             Map<String, byte[]> files = overlays(context, trims);
             if (!files.isEmpty()) {
                 // kurumi-init puts /kurumi-ov<i> over line i of the list.
